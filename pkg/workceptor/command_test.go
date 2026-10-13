@@ -114,8 +114,8 @@ func TestUnredactedStatus(t *testing.T) {
 func TestStart(t *testing.T) {
 	wu, mockBaseWorkUnit, mockNetceptor, w := createCommandTestSetup(t)
 
-	mockBaseWorkUnit.EXPECT().GetWorkceptor().Return(w).Times(2)
-	mockNetceptor.EXPECT().GetLogger().Times(2)
+	mockBaseWorkUnit.EXPECT().GetWorkceptor().Return(w)
+	mockNetceptor.EXPECT().GetLogger()
 	mockBaseWorkUnit.EXPECT().UpdateBasicStatus(gomock.Any(), gomock.Any(), gomock.Any()).AnyTimes()
 	statusExpectCalls(mockBaseWorkUnit)
 

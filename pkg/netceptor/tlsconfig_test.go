@@ -8,10 +8,12 @@ import (
 	"crypto/x509"
 	"encoding/pem"
 	"errors"
+	"net"
 	"os"
 	"strings"
 	"testing"
 
+	"github.com/ansible/receptor/pkg/logger"
 	"github.com/ansible/receptor/tests/utils"
 )
 
@@ -739,6 +741,30 @@ func TestReceptorVerifyFunc(t *testing.T) {
 			pinnedFingerprints:   nil,
 			wantErr:              false,
 		},
+		{
+			name:               "pinned fingerprint mismatch",
+			rawCerts:           [][]byte{block.Bytes},
+			tlscfg:             &tls.Config{RootCAs: rootCAs},
+			verifyType:         VerifyServer,
+			pinnedFingerprints: [][]byte{[]byte("not-a-matching-fingerprint")},
+			wantErr:            true,
+		},
+		{
+			name:       "invalid verification type",
+			rawCerts:   [][]byte{block.Bytes},
+			tlscfg:     &tls.Config{RootCAs: rootCAs},
+			verifyType: VerifyType(999),
+			wantErr:    true,
+		},
+		{
+			name:                 "receptor node ID mismatch",
+			rawCerts:             [][]byte{block.Bytes},
+			tlscfg:               &tls.Config{RootCAs: rootCAs},
+			verifyType:           VerifyServer,
+			expectedHostname:     "testnode",
+			expectedHostnameType: ExpectedHostnameTypeReceptor,
+			wantErr:              true,
+		},
 	}
 
 	for _, tt := range tests {
@@ -967,4 +993,84 @@ func tlsVersionToString(version uint16) string {
 	default:
 		return "unknown"
 	}
+}
+
+// remoteAddrConn is a net.Conn stub that only answers RemoteAddr, which is all
+// the TLS client-hello callback reads.
+type remoteAddrConn struct {
+	net.Conn
+	addr net.Addr
+}
+
+func (c remoteAddrConn) RemoteAddr() net.Addr {
+	return c.addr
+}
+
+func TestPeerLogFields(t *testing.T) {
+	if got := peerLogFields(nil); got != nil {
+		t.Errorf("expected nil fields for nil address, got %v", got)
+	}
+
+	nodeFields := peerLogFields(Addr{network: "netceptor", node: "peer-node", service: "svc"})
+	if nodeFields[logger.FieldRemoteID] != "peer-node" {
+		t.Errorf("expected remote_id for a Receptor address, got %v", nodeFields)
+	}
+
+	tcpAddr := &net.TCPAddr{IP: net.ParseIP("127.0.0.1"), Port: 8080}
+	addrFields := peerLogFields(tcpAddr)
+	if addrFields[logger.FieldRemoteAddr] != tcpAddr.String() {
+		t.Errorf("expected remote_addr for a transport address, got %v", addrFields)
+	}
+
+	emptyNode := peerLogFields(Addr{network: "netceptor", service: "svc"})
+	if _, ok := emptyNode[logger.FieldRemoteID]; ok {
+		t.Errorf("expected no remote_id when the node is unknown, got %v", emptyNode)
+	}
+}
+
+func TestPrepareTLSServerConfigGetConfigForClient(t *testing.T) {
+	caCert, tempCert, tempCertKey, tearDown := useUtilsSetupSuiteWithGenerateWithCA(t, "test-server")
+	t.Cleanup(func() { tearDown(t) })
+
+	MainInstance = New(context.Background(), "test-server")
+	t.Cleanup(func() { MainInstance.Shutdown() })
+
+	cfg := &TLSServerConfig{
+		Name:                   "test-server-callback",
+		Cert:                   tempCert,
+		Key:                    tempCertKey,
+		ClientCAs:              caCert,
+		SkipReceptorNamesCheck: true,
+	}
+	tlscfg, err := cfg.PrepareTLSServerConfig(MainInstance)
+	if err != nil {
+		t.Fatalf("PrepareTLSServerConfig: %v", err)
+	}
+	if tlscfg.GetConfigForClient == nil {
+		t.Fatal("expected GetConfigForClient to be set when client certs are requested")
+	}
+
+	t.Run("nil connection", func(t *testing.T) {
+		clone, err := tlscfg.GetConfigForClient(&tls.ClientHelloInfo{})
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if clone == nil || clone.GetConfigForClient != nil {
+			t.Error("expected a clone without GetConfigForClient")
+		}
+		if clone.VerifyPeerCertificate == nil {
+			t.Error("expected VerifyPeerCertificate to be set on the clone")
+		}
+	})
+
+	t.Run("receptor peer address", func(t *testing.T) {
+		conn := remoteAddrConn{addr: Addr{network: "netceptor", node: "peer-node", service: "svc"}}
+		clone, err := tlscfg.GetConfigForClient(&tls.ClientHelloInfo{Conn: conn})
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if clone.VerifyPeerCertificate == nil {
+			t.Error("expected VerifyPeerCertificate to be set on the clone")
+		}
+	})
 }

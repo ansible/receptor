@@ -1,12 +1,73 @@
 {
   "$schema": "https://docs.renovatebot.com/renovate-schema.json",
-  "enabledManagers": ["tekton"],
-  "tekton": {
-    "enabled": true,
-    "automerge": true,
-    "schedule": ["* */12 * * 1-5"],
-    "postUpgradeTasks": {
-      "commands": []
+  "enabledManagers": ["tekton", "gomod", "github-actions", "pep621", "custom.regex"],
+  "customManagers": [
+    {
+      "customType": "regex",
+      "description": "Bump GOLANGCI_LINT_VERSION in the Makefile and the workflow env",
+      "managerFilePatterns": [
+        "/(^|/)Makefile$/",
+        "/^\\.github/workflows/.*\\.ya?ml$/"
+      ],
+      "matchStrings": [
+        "GOLANGCI_LINT_VERSION\\s*(?:\\?=|:)\\s*['\"]?(?<currentValue>v?\\d+\\.\\d+\\.\\d+)['\"]?"
+      ],
+      "depNameTemplate": "golangci/golangci-lint",
+      "datasourceTemplate": "github-releases",
+      "versioningTemplate": "semver-coerced"
     }
-  }
+  ],
+  "gomod": {
+    "packageRules": [
+      {
+        "description": "Disable indirect and Go directive updates",
+        "matchDepTypes": ["indirect", "golang"],
+        "enabled": false
+      },
+      {
+        "description": "Group direct Go dependencies; require manual review",
+        "matchDepTypes": ["require"],
+        "constraintsFiltering": "strict",
+        "groupName": "Go dependencies",
+        "schedule": ["before 6am on Monday"]
+      }
+    ]
+  },
+  "lockFileMaintenance": {
+    "schedule": ["before 6am on Monday"]
+  },
+  "packageRules": [
+    {
+      "description": "Automatically merge Tekton updates",
+      "matchManagers": ["tekton"],
+      "automerge": true
+    },
+    {
+      "description": "Group all receptor-python-worker Python dependencies",
+      "matchManagers": ["pep621"],
+      "matchFileNames": ["receptor-python-worker/pyproject.toml"],
+      "groupName": "receptor-python-worker dependencies",
+      "schedule": ["before 6am on Monday"]
+    },
+    {
+      "description": "Group all receptorctl Python dependencies",
+      "matchManagers": ["pep621"],
+      "matchFileNames": ["receptorctl/pyproject.toml"],
+      "groupName": "receptorctl dependencies",
+      "schedule": ["before 6am on Monday"]
+    },
+    {
+      "description": "Ignore click >= 8.4.0 (deliberate upper bound, see #1553)",
+      "matchManagers": ["pep621"],
+      "matchPackageNames": ["click"],
+      "allowedVersions": "<8.4.0"
+    },
+    {
+      "description": "Do not update the Go version used by CI workflows",
+      "matchManagers": ["github-actions"],
+      "matchDepTypes": ["uses-with"],
+      "matchPackageNames": ["actions/go-versions"],
+      "enabled": false
+    }
+  ]
 }

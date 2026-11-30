@@ -15,7 +15,7 @@ Read this first, then open only the document for your task.
 | Command | Purpose |
 | --- | --- |
 | `make build-all` | Build for all supported platforms |
-| `make test` | Run the unit tests |
+| `make test` | Run the full test suite (`go test ./...`, including functional tests; builds `receptor` first) |
 | `make lint` | Run golangci-lint (installs the pinned version if needed) |
 | `make format` | Run `gofmt` over `cmd/` and `pkg/` |
 | `make generate` | Regenerate gomock mocks from `generate.go` |

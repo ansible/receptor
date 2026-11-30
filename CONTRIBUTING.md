@@ -31,6 +31,8 @@ Have questions about this document or anything not covered here? Create a topic 
 - We ask all of our community members and contributors to adhere to the [Ansible code of conduct](http://docs.ansible.com/ansible/latest/community/code_of_conduct.html). If you have questions, or need assistance, please reach out to our community team at [codeofconduct@ansible.com](mailto:codeofconduct@ansible.com)
 - Follow the Go coding standards in [STANDARDS.md](STANDARDS.md).
 
+## Setting up your development environment
+
 ### Fork and clone the Receptor repo
 
 If you have not done so already, you'll need to fork the Receptor repo on GitHub. For more on how to do this, see [Fork a Repo](https://help.github.com/articles/fork-a-repo/).

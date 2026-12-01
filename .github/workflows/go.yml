@@ -1,11 +1,15 @@
 ---
-name: CI
+name: Go
 
 on:  # yamllint disable-line rule:truthy
-  pull_request:  # yamllint disable-line rule:empty-values
+  workflow_call:  # yamllint disable-line rule:empty-values
+    inputs:
+      go-version:
+        type: string
+        description: The Go version to use.
+        required: true
 
 env:
-  DESIRED_GO_VERSION: '1.25'
   DESIRED_GOLANGCI_LINT_VERSION: 'v2.12.2'
   DESIRED_PYTHON_VERSION: '3.12'
 
@@ -21,20 +25,16 @@ jobs:
 
       - uses: actions/setup-go@v7
         with:
-          go-version: ${{ env.DESIRED_GO_VERSION }}
+          go-version: ${{ inputs.go-version }}
 
       - name: golangci-lint
         uses: golangci/golangci-lint-action@v7
         with:
           version: ${{ env.DESIRED_GOLANGCI_LINT_VERSION }}
 
-  receptor:
-    name: receptor (Go ${{ matrix.go-version }})
+  go-test:
+    name: go test coverage
     runs-on: ubuntu-latest
-    strategy:
-      fail-fast: false
-      matrix:
-        go-version: ["1.25"]
     steps:
       - name: Checkout
         uses: actions/checkout@v7
@@ -44,12 +44,16 @@ jobs:
       - name: Set up Go
         uses: actions/setup-go@v7
         with:
-          go-version: ${{ matrix.go-version }}
+          go-version: ${{ inputs.go-version }}
 
-      - name: build and install receptor
-        run: |
-          make build-all
-          sudo cp ./receptor /usr/local/bin/receptor
+      - name: Download receptor binary
+        uses: actions/download-artifact@v8
+        with:
+          name: receptor-${{ inputs.go-version }}
+          path: .
+
+      - name: Set executable bit on the receptor binary
+        run: chmod +x ./receptor
 
       - name: Download kind binary
         run: curl --proto '=https' --tlsv1.2 -Lo ./kind https://kind.sigs.k8s.io/dl/latest/kind-linux-amd64 && chmod +x ./kind
@@ -63,8 +67,35 @@ jobs:
       - name: Interact with the cluster
         run: kubectl get nodes
 
-      - name: Run receptor tests
-        run: make test
+      - name: Install go junit reporting
+        run: go install github.com/jstemmer/go-junit-report/v2@460a2d67ceb019d5e4c86ed30ba6c8894ac094c8
+
+      - name: Run receptor tests (coverage + junit)
+        run: |
+          set -o pipefail
+          PATH="${PWD}:${PATH}" go test -v $(go list ./... | grep -vE 'mock_|example') \
+            -count=1 \
+            -race \
+            -covermode=atomic \
+            -coverprofile=coverage.txt \
+            -timeout 10m 2>&1 | go-junit-report > report.xml
+
+      - name: Upload test results to dashboard
+        if: >-
+          !cancelled()
+          && github.event_name == 'push'
+          && github.repository == 'ansible/receptor'
+          && github.ref_name == github.event.repository.default_branch
+        env:
+          PDE_ORG_RESULTS_AGGREGATOR_UPLOAD_USER: ${{ vars.PDE_ORG_RESULTS_AGGREGATOR_UPLOAD_USER }}
+          PDE_ORG_RESULTS_UPLOAD_PASSWORD: ${{ secrets.PDE_ORG_RESULTS_UPLOAD_PASSWORD }}
+        run: >-
+          curl -v --user "$PDE_ORG_RESULTS_AGGREGATOR_UPLOAD_USER:$PDE_ORG_RESULTS_UPLOAD_PASSWORD"
+          --form "xunit_xml=@report.xml"
+          --form "component_name=receptor"
+          --form "git_commit_sha=${{ github.sha }}"
+          --form "git_repository_url=https://github.com/${{ github.repository }}"
+          "${{ vars.PDE_ORG_RESULTS_AGGREGATOR_UPLOAD_URL }}/api/results/upload/"
 
       - name: get k8s logs
         if: ${{ failure() }}
@@ -74,51 +105,18 @@ jobs:
         if: ${{ failure() }}
         run: find /tmp/receptor-testing -name controlsock -delete
 
-      - name: Artifact receptor data for ${{ matrix.go-version }}
+      - name: Artifact receptor data
         uses: actions/upload-artifact@v7
         if: ${{ failure() }}
         with:
-          name: test-logs-${{ matrix.go-version }}
+          name: test-logs
           path: /tmp/receptor-testing
 
-      - name: Archive receptor binary for ${{ matrix.go-version }}
+      - name: Upload Code Coverage Report from Receptor Unit Tests
         uses: actions/upload-artifact@v7
         with:
-          name: receptor-${{ matrix.go-version }}
-          path: /usr/local/bin/receptor
-
-  receptorctl:
-    name: Run receptorctl tests${{ '' }}  # Nest jobs under the same sidebar category
-    needs: receptor
-    strategy:
-      fail-fast: false
-      matrix:
-        python-version:
-          # NOTE: The highest and the lowest versions come
-          # NOTE: first as their statuses are most likely to
-          # NOTE: signal problems early:
-          - 3.12
-          - 3.11
-          - "3.10"
-    uses: ./.github/workflows/reusable-nox.yml
-    with:
-      python-version: ${{ matrix.python-version }}
-      session: tests-${{ matrix.python-version }}
-      download-receptor: true
-      go-version: '1.25'
-
-  lint-receptorctl:
-    name: Lint receptorctl${{ '' }}  # Nest jobs under the same sidebar category
-    strategy:
-      fail-fast: false
-      matrix:
-        session:
-          - check_style
-          - check_format
-    uses: ./.github/workflows/reusable-nox.yml
-    with:
-      python-version: '3.12'
-      session: ${{ matrix.session }}
+          name: receptor-coverage-report
+          path: coverage.txt
 
   container:
     name: container

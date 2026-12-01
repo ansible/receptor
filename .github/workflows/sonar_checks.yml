@@ -1,9 +1,9 @@
-name: SonarQube Static Scans (PR)
+name: SonarQube Static Scans
 
 on:
   workflow_run:
     workflows:
-      - Codecov
+      - CI
     types:
       - completed
 
@@ -13,14 +13,31 @@ jobs:
       contents: read
       actions: read
       pull-requests: read
-    name: SonarQube Static Scans (PR)
+    name: SonarQube Static Scans
     runs-on: ubuntu-latest
-    env:
-        go_version: '1.25'
-    if: github.event.workflow_run.conclusion == 'success' && github.event.workflow_run.event == 'pull_request'
+    if: >-
+      github.event.workflow_run.conclusion == 'success'
+      && (
+        github.event.workflow_run.event == 'pull_request'
+        || (
+          github.event.workflow_run.event == 'push'
+          && github.repository == 'ansible/receptor'
+          && github.event.workflow_run.head_branch == 'devel'
+        )
+      )
 
     steps:
-      - name: Checkout Code
+      # Push scans the exact commit CI analyzed; PR scans use `gh pr checkout`
+      # below so forked heads remain reachable.
+      - name: Checkout Code (push)
+        if: github.event.workflow_run.event == 'push'
+        uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+          ref: ${{ github.event.workflow_run.head_sha }}
+
+      - name: Checkout Code (pull request)
+        if: github.event.workflow_run.event == 'pull_request'
         uses: actions/checkout@v7
         with:
           fetch-depth: 0
@@ -50,6 +67,7 @@ jobs:
           run-id: ${{ github.event.workflow_run.id }}
 
       - name: Fetch PR Number
+        if: github.event.workflow_run.event == 'pull_request'
         uses: actions/download-artifact@v8
         with:
           name: pr_number
@@ -58,12 +76,14 @@ jobs:
           run-id: ${{ github.event.workflow_run.id }}
 
       - name: Extract PR Number
+        if: github.event.workflow_run.event == 'pull_request'
         run: |
           cat pr_number.txt
           echo $(head -n1 pr_number.txt | awk '{print $2}')
           echo "PR_NUMBER=$(head -n1 pr_number.txt | awk '{print $2}')" >> $GITHUB_ENV
 
       - name: Get Additional PR Information
+        if: github.event.workflow_run.event == 'pull_request'
         uses: octokit/request-action@v2.x
         id: pr_info
         with:
@@ -74,17 +94,20 @@ jobs:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
 
       - name: Set Additional PR Information
+        if: github.event.workflow_run.event == 'pull_request'
         run: |
           echo "PR_BASE=${{ fromJson(steps.pr_info.outputs.data).base.ref }}" >> $GITHUB_ENV
           echo "PR_HEAD=${{ fromJson(steps.pr_info.outputs.data).head.ref }}" >> $GITHUB_ENV
 
       - name: Checkout Code for PR
+        if: github.event.workflow_run.event == 'pull_request'
         run: |
           gh pr checkout ${{ env.PR_NUMBER }}
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
 
-      - name: SonarQube Scan for receptor
+      - name: SonarQube Scan for receptor (pull request)
+        if: github.event.workflow_run.event == 'pull_request'
         uses: SonarSource/sonarqube-scan-action@v7
         env:
           SONAR_TOKEN: ${{ secrets[format('{0}', vars.SONAR_TOKEN_SECRET_NAME)] }}
@@ -94,5 +117,16 @@ jobs:
             -Dsonar.pullrequest.key=${{ env.PR_NUMBER }}
             -Dsonar.pullrequest.branch=${{ env.PR_HEAD }}
             -Dsonar.pullrequest.base=${{ env.PR_BASE }}
+            -Dsonar.go.coverage.reportPaths=coverage.txt
+            -Dsonar.python.coverage.reportPaths=receptorctl_coverage.xml,python_worker_coverage.xml
+
+      - name: SonarQube Scan for receptor (push)
+        if: github.event.workflow_run.event == 'push'
+        uses: SonarSource/sonarqube-scan-action@v7
+        env:
+          SONAR_TOKEN: ${{ secrets[format('{0}', vars.SONAR_TOKEN_SECRET_NAME)] }}
+        with:
+          args: >
+            -Dsonar.scm.revision=${{ github.event.workflow_run.head_sha }}
             -Dsonar.go.coverage.reportPaths=coverage.txt
             -Dsonar.python.coverage.reportPaths=receptorctl_coverage.xml,python_worker_coverage.xml

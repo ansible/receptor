@@ -1,6 +1,6 @@
 {
   "$schema": "https://docs.renovatebot.com/renovate-schema.json",
-  "enabledManagers": ["tekton", "gomod", "github-actions", "pep621", "custom.regex"],
+  "enabledManagers": ["tekton", "gomod", "github-actions", "pep621", "dockerfile", "custom.regex"],
   "customManagers": [
     {
       "customType": "regex",
@@ -17,11 +17,19 @@
       "versioningTemplate": "semver-coerced"
     }
   ],
+  "vulnerabilityAlerts": {
+    "enabled": true
+  },
   "gomod": {
     "packageRules": [
       {
-        "description": "Disable indirect and Go directive updates",
-        "matchDepTypes": ["indirect", "golang"],
+        "description": "Disable indirect, Go, and toolchain directive updates",
+        "matchDepTypes": ["indirect", "golang", "toolchain"],
+        "enabled": false
+      },
+      {
+        "description": "Disable Go major updates: they change module paths and need manual import/API changes",
+        "matchUpdateTypes": ["major"],
         "enabled": false
       },
       {
@@ -39,8 +47,13 @@
   "packageRules": [
     {
       "description": "Automatically merge Tekton updates",
-      "matchManagers": ["tekton"],
-      "automerge": true
+      "matchManagers": ["tekton"]
+    },
+    {
+      "description": "Use Red Hat versioning for UBI base images",
+      "matchManagers": ["dockerfile"],
+      "matchPackageNames": ["registry.access.redhat.com/ubi9/ubi"],
+      "versioning": "redhat"
     },
     {
       "description": "Group all receptor-python-worker Python dependencies",

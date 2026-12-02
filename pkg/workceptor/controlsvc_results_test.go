@@ -132,7 +132,7 @@ func TestControlFuncResultsUnsignedRemoteWithVerificationKey(t *testing.T) {
 
 	mockNC := mock_workceptor.NewMockNetceptorForWorkceptor(ctrl)
 	mockNC.EXPECT().NodeID().Return("testnode").AnyTimes()
-	mockNC.EXPECT().GetLogger().Return(logger.NewReceptorLogger("")).AnyTimes()
+	mockNC.EXPECT().GetLogger().Return(logger.NewReceptorLogger()).AnyTimes()
 
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()

@@ -8,6 +8,10 @@ on:  # yamllint disable-line rule:truthy
         type: string
         description: The Go version to use.
         required: true
+    secrets:
+      PDE_ORG_RESULTS_UPLOAD_PASSWORD:
+        description: Password for uploading test results to the PDE dashboard.
+        required: false
 
 env:
   DESIRED_GOLANGCI_LINT_VERSION: 'v2.12.2'

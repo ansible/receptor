@@ -2,6 +2,8 @@ name: SonarQube Static Scans
 
 on:
   workflow_run:
+    # Matched by workflow *name*, not file path. Renaming the `name:` in
+    # ci-gate.yml requires updating its name here as well.
     workflows:
       - CI
     types:

@@ -26,7 +26,8 @@ jobs:
     uses: ./.github/workflows/go.yml
     with:
       go-version: '1.25'
-    secrets: inherit
+    secrets:
+      PDE_ORG_RESULTS_UPLOAD_PASSWORD: ${{ secrets.PDE_ORG_RESULTS_UPLOAD_PASSWORD }}
 
   python:
     # Python tests use the receptor binary produced by build.yml.

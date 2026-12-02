@@ -2097,7 +2097,7 @@ func assertForwardedSignWorkPayload(t *testing.T, signWork bool, want string, pa
 	ctrl := gomock.NewController(t)
 	parserNC := mock_workceptor.NewMockNetceptorForWorkceptor(ctrl)
 	parserNC.EXPECT().NodeID().Return(logTestLocalNode).AnyTimes()
-	parserNC.EXPECT().GetLogger().Return(logger.NewReceptorLogger("")).AnyTimes()
+	parserNC.EXPECT().GetLogger().Return(logger.NewReceptorLogger()).AnyTimes()
 	parser, err := workceptor.New(context.Background(), parserNC, t.TempDir())
 	if err != nil {
 		t.Fatalf("could not create workceptor for payload parsing: %v", err)

@@ -1,9 +1,8 @@
 DCO
 ===
 
-All contributors must use `git commit --signoff` for any
-commit to be merged, and agree that usage of --signoff constitutes
-agreement with the terms of DCO 1.1, which appears below:
+By contributing to this project you agree to the Developer Certificate
+of Origin (DCO) 1.1, which appears below:
 
 ```
 Developer Certificate of Origin

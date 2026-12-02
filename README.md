@@ -62,6 +62,6 @@ Receptor can also take its configuration from a file in YAML format. The allowed
 
 We welcome contributions of all kinds. Before you start:
 
-* Read [CONTRIBUTING.md](CONTRIBUTING.md) for the development setup, pull request process, and DCO requirements.
+* Read [CONTRIBUTING.md](CONTRIBUTING.md) for the development setup, pull request process, and DCO.
 * Read [STANDARDS.md](STANDARDS.md) for the Go coding standards used in this project.
 * If you are an AI agent or LLM, start with [AGENTS.md](AGENTS.md), which routes you to the right document for each task.

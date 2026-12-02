@@ -24,7 +24,7 @@ Read this first, then open only the document for your task.
 
 ## Rules
 
-- Target `devel`; commits need `git commit --signoff`; rebase, don't merge.
+- Target `devel`; rebase, don't merge.
 - Make the smallest change; don't refactor unrelated code.
 - Never hand-edit generated mocks; change the interface and run `make generate`.
 - Run `make build-all`, `make test`, and `make lint` before finishing.

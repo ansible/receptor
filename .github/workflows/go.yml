@@ -82,7 +82,7 @@ jobs:
             -race \
             -covermode=atomic \
             -coverprofile=coverage.txt \
-            -timeout 10m 2>&1 | go-junit-report > report.xml
+            -timeout 10m 2>&1 | tee test-output.log | go-junit-report > report.xml
 
       - name: Upload test results to dashboard
         if: >-
@@ -115,6 +115,15 @@ jobs:
         with:
           name: test-logs
           path: /tmp/receptor-testing
+
+      - name: Upload test output
+        uses: actions/upload-artifact@v7
+        if: ${{ failure() }}
+        with:
+          name: test-output
+          path: |
+            report.xml
+            test-output.log
 
       - name: Upload Code Coverage Report from Receptor Unit Tests
         uses: actions/upload-artifact@v7

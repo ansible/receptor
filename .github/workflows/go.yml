@@ -14,7 +14,7 @@ on:  # yamllint disable-line rule:truthy
         required: false
 
 env:
-  DESIRED_GOLANGCI_LINT_VERSION: 'v2.12.2'
+  DESIRED_GOLANGCI_LINT_VERSION: 'v2.15.0'
   DESIRED_PYTHON_VERSION: '3.12'
 
 jobs:

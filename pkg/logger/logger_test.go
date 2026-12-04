@@ -9,8 +9,6 @@ import (
 )
 
 func TestGetLogLevelByName(t *testing.T) {
-	receptorLogger := NewReceptorLogger()
-
 	testCases := []struct {
 		name  string
 		error bool
@@ -24,7 +22,7 @@ func TestGetLogLevelByName(t *testing.T) {
 
 	for _, testCase := range testCases {
 		t.Run(testCase.name, func(t *testing.T) {
-			_, err := receptorLogger.GetLogLevelByName(testCase.name)
+			_, err := GetLogLevelByName(testCase.name)
 			if err != nil {
 				t.Error(err)
 			}
@@ -33,16 +31,13 @@ func TestGetLogLevelByName(t *testing.T) {
 }
 
 func TestGetLogLevelByNameWithError(t *testing.T) {
-	receptorLogger := NewReceptorLogger()
-	_, err := receptorLogger.GetLogLevelByName("does not exist")
+	_, err := GetLogLevelByName("does not exist")
 	if err == nil {
 		t.Error("should have error")
 	}
 }
 
 func TestLogLevelToName(t *testing.T) {
-	receptorLogger := NewReceptorLogger()
-
 	testCases := []struct {
 		level int
 	}{
@@ -56,7 +51,7 @@ func TestLogLevelToName(t *testing.T) {
 	for _, testCase := range testCases {
 		name := fmt.Sprintf("level: %d", testCase.level)
 		t.Run(name, func(t *testing.T) {
-			_, err := receptorLogger.LogLevelToName(testCase.level)
+			_, err := LogLevelToName(testCase.level)
 			if err != nil {
 				t.Error(err)
 			}
@@ -65,8 +60,7 @@ func TestLogLevelToName(t *testing.T) {
 }
 
 func TestLogLevelToNameWithError(t *testing.T) {
-	receptorLogger := NewReceptorLogger()
-	_, err := receptorLogger.LogLevelToName(123)
+	_, err := LogLevelToName(123)
 	if err == nil {
 		t.Error("should have error")
 	}
@@ -146,7 +140,7 @@ func TestSanitizedLog(t *testing.T) {
 			registerLogger:        false,
 		},
 		{
-			name:                  "simple message",
+			name:                  "no prefix",
 			level:                 InfoLevel,
 			format:                "noprefix %s",
 			args:                  []interface{}{"ok"},
@@ -190,7 +184,7 @@ func TestSanitizedLog(t *testing.T) {
 			rl := NewReceptorLogger()
 			rl.SetOutput(&buf)
 
-			rl.SanitizedLog(tc.level, tc.format, tc.args...)
+			rl.sanitizedLog(tc.level, tc.format, tc.args...)
 
 			got := buf.String()
 
@@ -379,6 +373,7 @@ func TestSanitizedLogMethods(t *testing.T) {
 		levelName string
 		call      logCall
 	}{
+		{"SanitizedError", ErrorLevel, "ERROR", func(rl *ReceptorLogger, msg string) { rl.SanitizedError("%s", msg) }},
 		{"SanitizedWarning", WarningLevel, "WARNING", func(rl *ReceptorLogger, msg string) { rl.SanitizedWarning("%s", msg) }},
 		{"SanitizedInfo", InfoLevel, "INFO", func(rl *ReceptorLogger, msg string) { rl.SanitizedInfo("%s", msg) }},
 		{"SanitizedDebug", DebugLevel, "DEBUG", func(rl *ReceptorLogger, msg string) { rl.SanitizedDebug("%s", msg) }},
@@ -451,56 +446,250 @@ func TestTraceCfgPrepare(t *testing.T) {
 	}
 }
 
-func assertSuffixFieldsPresent(t *testing.T, logLine string, expected map[string]string) {
-	t.Helper()
-	for k, v := range expected {
-		needle := `"` + k + `":"` + v + `"`
-		if !strings.Contains(logLine, needle) {
-			t.Errorf("expected key-value pair %s not found in log: %s", needle, logLine)
+// syncBuffer is a concurrency-safe writer for capturing log output.
+type syncBuffer struct {
+	m   sync.Mutex
+	buf bytes.Buffer
+}
+
+func (b *syncBuffer) Write(p []byte) (int, error) {
+	b.m.Lock()
+	defer b.m.Unlock()
+
+	return b.buf.Write(p)
+}
+
+func (b *syncBuffer) String() string {
+	b.m.Lock()
+	defer b.m.Unlock()
+
+	return b.buf.String()
+}
+
+func TestLoggerAppendsSuffix(t *testing.T) {
+	origLevel := GetLogLevel()
+	defer SetGlobalLogLevel(origLevel)
+	SetGlobalLogLevel(DebugLevel)
+
+	var buf bytes.Buffer
+	rl := NewReceptorLogger().WithExtraSuffix(map[string]string{"node_id": "control-a"})
+	rl.SetOutput(&buf)
+
+	rl.Info("plain line\n")
+	rl.SanitizedInfo("sanitized line\n")
+
+	got := buf.String()
+	if strings.Count(got, `"node_id":"control-a"`) != 2 {
+		t.Errorf("expected node_id on every line, got: %q", got)
+	}
+	if strings.Count(got, "\n") != 2 {
+		t.Errorf("expected one line per log call, got: %q", got)
+	}
+}
+
+// TestSuffixPreservesNewlinesForUnsanitizedLogs locks in the distinction
+// between log (multi-line allowed) and sanitizedLog (newlines removed), which
+// must hold even when a structured suffix is attached.
+func TestSuffixPreservesNewlinesForUnsanitizedLogs(t *testing.T) {
+	origLevel := GetLogLevel()
+	defer SetGlobalLogLevel(origLevel)
+	SetGlobalLogLevel(DebugLevel)
+
+	var buf bytes.Buffer
+	rl := NewReceptorLogger().WithExtraSuffix(map[string]string{"node_id": "control-a"})
+	rl.SetOutput(&buf)
+
+	rl.Info("first\nsecond")
+	rl.SanitizedInfo("first\nsecond")
+
+	lines := strings.Split(strings.TrimSuffix(buf.String(), "\n"), "\n")
+	if len(lines) != 3 {
+		t.Fatalf("expected Info to span two lines and SanitizedInfo one, got %d line(s): %q", len(lines), buf.String())
+	}
+	// Info keeps the line break, and the suffix stays on its last line.
+	if !strings.Contains(lines[0], "first") || strings.Contains(lines[0], `"node_id"`) {
+		t.Errorf("unexpected first line: %q", lines[0])
+	}
+	if !strings.Contains(lines[1], "second") || !strings.Contains(lines[1], `"node_id":"control-a"`) {
+		t.Errorf("expected suffix on the continuation line: %q", lines[1])
+	}
+	// SanitizedInfo collapses the newline onto a single suffixed line.
+	if !strings.Contains(lines[2], "firstsecond") || !strings.Contains(lines[2], `"node_id":"control-a"`) {
+		t.Errorf("expected sanitized line without a break: %q", lines[2])
+	}
+}
+
+func TestSuffixBuilders(t *testing.T) {
+	origLevel := GetLogLevel()
+	defer SetGlobalLogLevel(origLevel)
+	SetGlobalLogLevel(InfoLevel)
+
+	base := NewReceptorLogger()
+
+	withNode := base.WithNodeID("control-a")
+	if !withNode.HasSuffixField(FieldNodeID) {
+		t.Error("WithNodeID logger should carry node_id")
+	}
+	if withNode.HasSuffixField(FieldRemoteID) {
+		t.Error("WithNodeID logger should not carry remote_id")
+	}
+	if base.HasSuffixField(FieldNodeID) {
+		t.Error("WithExtraSuffix must not mutate the receiver")
+	}
+
+	withRemote := withNode.WithRemoteID("execution-a")
+	if !withRemote.HasSuffixField(FieldRemoteID) {
+		t.Error("WithRemoteID logger should carry remote_id")
+	}
+	if !withRemote.HasSuffixField(FieldNodeID) {
+		t.Error("WithRemoteID should inherit node_id")
+	}
+
+	var buf bytes.Buffer
+	withRemote.SetOutput(&buf)
+	withRemote.Info("child line")
+
+	got := buf.String()
+	if !strings.Contains(got, `"node_id":"control-a"`) {
+		t.Errorf("expected inherited node_id, got: %q", got)
+	}
+	if !strings.Contains(got, `"remote_id":"execution-a"`) {
+		t.Errorf("expected remote_id, got: %q", got)
+	}
+}
+
+func TestEmptySuffixAddsNothing(t *testing.T) {
+	origLevel := GetLogLevel()
+	defer SetGlobalLogLevel(origLevel)
+	SetGlobalLogLevel(DebugLevel)
+
+	var buf bytes.Buffer
+	rl := NewReceptorLogger()
+	rl.SetOutput(&buf)
+
+	rl.Info("plain line")
+
+	got := strings.TrimSuffix(buf.String(), "\n")
+	if !strings.HasSuffix(got, "plain line") {
+		t.Errorf("expected no suffix, got: %q", got)
+	}
+}
+
+func TestWithSuffixInheritsOutput(t *testing.T) {
+	origLevel := GetLogLevel()
+	defer SetGlobalLogLevel(origLevel)
+	SetGlobalLogLevel(DebugLevel)
+
+	var buf bytes.Buffer
+	parent := NewReceptorLogger()
+	parent.SetOutput(&buf)
+
+	child := parent.WithExtraSuffix(map[string]string{"node_id": "control-a", "remote_id": "execution-a"})
+	child.Info("child line")
+
+	got := buf.String()
+	if !strings.Contains(got, `"remote_id":"execution-a"`) {
+		t.Errorf("expected child suffix in parent's output, got: %q", got)
+	}
+	if !strings.Contains(got, "child line") {
+		t.Errorf("expected message body in output, got: %q", got)
+	}
+}
+
+// TestConcurrentSuffixIsolation validates that
+// per-connection remote_id must never leak into another goroutine's lines.
+func TestConcurrentSuffixIsolation(t *testing.T) {
+	origLevel := GetLogLevel()
+	defer SetGlobalLogLevel(origLevel)
+	SetGlobalLogLevel(DebugLevel)
+
+	out := &syncBuffer{}
+	parent := NewReceptorLogger()
+	parent.SetOutput(out)
+
+	const goroutines = 16
+
+	const lines = 50
+
+	var wg sync.WaitGroup
+	for i := 0; i < goroutines; i++ {
+		wg.Add(1)
+		go func(i int) {
+			defer wg.Done()
+			remoteID := fmt.Sprintf("execution-%d", i)
+			rl := parent.WithExtraSuffix(map[string]string{"node_id": "control-a", "remote_id": remoteID})
+			for j := 0; j < lines; j++ {
+				rl.Info("work on %s is %d", remoteID, j)
+			}
+		}(i)
+	}
+	wg.Wait()
+
+	for _, line := range strings.Split(out.String(), "\n") {
+		if line == "" {
+			continue
+		}
+		idx := strings.Index(line, "work on ")
+		if idx == -1 {
+			continue
+		}
+		var loggedRemote string
+		if _, err := fmt.Sscanf(line[idx:], "work on %s", &loggedRemote); err != nil {
+			t.Fatalf("could not parse log line %q: %v", line, err)
+		}
+		if !strings.Contains(line, `"remote_id":"`+loggedRemote+`"`) {
+			t.Errorf("remote_id does not match the emitting goroutine: %s", line)
 		}
 	}
 }
 
-func TestGetLoggerWithSuffix(t *testing.T) {
-	SetGlobalLogLevel(4)
+// TestConcurrentLevelLabelsStayConsistent validates that the
+// level label and the message must be emitted atomically, so a line logged at
+// one level can never carry another goroutine's level label.
+func TestConcurrentLevelLabelsStayConsistent(t *testing.T) {
+	origLevel := GetLogLevel()
+	defer SetGlobalLogLevel(origLevel)
+	SetGlobalLogLevel(TraceLevel)
 
-	t.Run("initial suffix", func(t *testing.T) {
-		var logBuffer bytes.Buffer
-		testname := "Initial Suffix Example"
-		suffix := map[string]string{
-			"node_id":   "controller",
-			"remote_id": "hop",
-		}
-		receptorLogger := NewReceptorLoggerWithSuffix(suffix)
-		receptorLogger.SetOutput(&logBuffer)
+	out := &syncBuffer{}
+	rl := NewReceptorLogger()
+	rl.SetOutput(out)
 
-		receptorLogger.Error("%s", testname)
-		if !strings.Contains(logBuffer.String(), testname) {
-			t.Errorf("expected log message %s not found in log: %s", testname, logBuffer.String())
-		}
-		assertSuffixFieldsPresent(t, logBuffer.String(), suffix)
-	})
-	t.Run("updated suffix", func(t *testing.T) {
-		var logBuffer bytes.Buffer
-		testname := "Updated Suffix Example"
-		suffix := map[string]string{
-			"node_id":   "controller",
-			"remote_id": "hop",
-		}
-		receptorLogger := NewReceptorLoggerWithSuffix(suffix)
-		receptorLogger.SetOutput(&logBuffer)
+	levels := []struct {
+		name string
+		log  func(string, ...interface{})
+	}{
+		{"INFO", rl.Info},
+		{"DEBUG", rl.Debug},
+		{"TRACE", rl.Trace},
+		{"WARNING", rl.Warning},
+		{"ERROR", rl.Error},
+	}
 
-		updated := map[string]string{
-			"cost": "12",
-		}
-		receptorLogger.UpdateSuffix(updated)
-		receptorLogger.SanitizedError("%s", testname)
+	var wg sync.WaitGroup
+	for i := 0; i < 32; i++ {
+		l := levels[i%len(levels)]
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for j := 0; j < 50; j++ {
+				l.log("%s level marker", l.name)
+			}
+		}()
+	}
+	wg.Wait()
 
-		if !strings.Contains(logBuffer.String(), testname) {
-			t.Errorf("expected log message %s not found in log: %s", testname, logBuffer.String())
+	for _, line := range strings.Split(out.String(), "\n") {
+		if line == "" {
+			continue
 		}
-
-		assertSuffixFieldsPresent(t, logBuffer.String(), suffix)
-		assertSuffixFieldsPresent(t, logBuffer.String(), updated)
-	})
+		fields := strings.Fields(line)
+		if len(fields) == 0 {
+			t.Fatalf("empty log line")
+		}
+		level := fields[0]
+		if !strings.Contains(line, level+" level marker") {
+			t.Errorf("level label does not match the message: %q", line)
+		}
+	}
 }

@@ -10,6 +10,7 @@ import (
 	"encoding/pem"
 	"errors"
 	"fmt"
+	"net"
 	"os"
 	"strings"
 	"time"
@@ -97,6 +98,22 @@ func baseTLS(minTLS13 bool) *tls.Config {
 	return tlscfg
 }
 
+// peerLogFields returns structured log fields identifying the transport peer
+// from its address. When the peer is a Receptor node (for example over QUIC),
+// its node ID is used so the line carries the same remote_id as post-handshake
+// lines. For a plain transport address (for example a TCP backend) the peer is
+// only known by remote_addr.
+func peerLogFields(addr net.Addr) map[string]string {
+	if addr == nil {
+		return nil
+	}
+	if node, ok := remoteIDFromAddr(addr); ok {
+		return map[string]string{logger.FieldRemoteID: node}
+	}
+
+	return map[string]string{logger.FieldRemoteAddr: addr.String()}
+}
+
 // TLSServerConfig stores the configuration options for a TLS server.
 type TLSServerConfig struct {
 	Name                   string   `required:"true" description:"Name of this TLS server configuration"`
@@ -158,8 +175,34 @@ func (cfg TLSServerConfig) PrepareTLSServerConfig(n *Netceptor) (*tls.Config, er
 	}
 
 	if tlscfg.ClientAuth != tls.NoClientCert {
-		tlscfg.VerifyPeerCertificate = ReceptorVerifyFunc(tlscfg, pinnedFingerprints, //nolint:gosec // G123: custom peer verification is intentional
-			"", ExpectedHostnameTypeDNS, VerifyClient, n.Logger)
+		// VerifyPeerCertificate must be set on the config returned by
+		// GetConfigForClient: when GetConfigForClient returns a config, the
+		// top-level VerifyPeerCertificate is not used.
+		//
+		// Pre-handshake TLS failures happen before the Receptor handshake.
+		// peerLogFields attributes them to the transport peer so the line can
+		// be correlated with the peer's own backend logs.
+		//
+		// Note: Netceptor.listen replaces this callback with
+		// GetConfigForClientOverride when ClientAuth is
+		// RequireAndVerifyClientCert. This callback therefore applies to the
+		// VerifyClientCertIfGiven case and to TLS listeners that are served
+		// directly with tls.Server rather than through Netceptor.listen.
+		tlscfg.GetConfigForClient = func(hi *tls.ClientHelloInfo) (*tls.Config, error) { //nolint:gosec // G123: custom peer verification is intentional
+			clone := tlscfg.Clone()
+			clone.GetConfigForClient = nil
+			// A nil hi.Conn only means the peer address is unavailable (for
+			// example a direct tls.Server); verification does not depend on it,
+			// so continue without peer fields rather than failing the handshake.
+			var peerAddr net.Addr
+			if hi.Conn != nil {
+				peerAddr = hi.Conn.RemoteAddr()
+			}
+			clone.VerifyPeerCertificate = ReceptorVerifyFunc(clone, pinnedFingerprints, //nolint:gosec // G123: custom peer verification is intentional
+				"", ExpectedHostnameTypeDNS, VerifyClient, n.Logger.WithExtraSuffix(peerLogFields(peerAddr)))
+
+			return clone, nil
+		}
 	}
 
 	return tlscfg, nil
@@ -417,12 +460,12 @@ func verifyReceptorNodeID(cert *x509.Certificate, expectedHostname string, logge
 
 // ReceptorVerifyFunc generates a function that verifies a Receptor node ID.
 func ReceptorVerifyFunc(tlscfg *tls.Config, pinnedFingerprints [][]byte, expectedHostname string,
-	expectedHostnameType ExpectedHostnameType, verifyType VerifyType, logger *logger.ReceptorLogger,
+	expectedHostnameType ExpectedHostnameType, verifyType VerifyType, logBase *logger.ReceptorLogger,
 ) func(rawCerts [][]byte, verifiedChains [][]*x509.Certificate) error {
 	return func(rawCerts [][]byte, verifiedChains [][]*x509.Certificate) error {
 		// Validate certificates are provided.
 		if len(rawCerts) == 0 {
-			logger.Error("RVF failed: peer certificate missing")
+			logBase.Error("RVF failed: peer certificate missing")
 
 			return fmt.Errorf("RVF failed: peer certificate missing")
 		}
@@ -432,16 +475,28 @@ func ReceptorVerifyFunc(tlscfg *tls.Config, pinnedFingerprints [][]byte, expecte
 		for i, asn1Data := range rawCerts {
 			cert, err := x509.ParseCertificate(asn1Data)
 			if err != nil {
-				logger.Error("RVF failed to parse: %s", err)
+				logBase.Error("RVF failed to parse: %s", err)
 
 				return fmt.Errorf("failed to parse certificate from server: %w", err)
 			}
 			certs[i] = cert
 		}
 
+		// The server callback already computed the peer fields once from the
+		// transport address. Only when it supplied no remote_id -- i.e. the
+		// transport peer is not a known Receptor node -- fall back to the
+		// Receptor names the presented certificate claims. Where remote_id is
+		// already known, it must not be overwritten by a claimed name.
+		log := logBase
+		if expectedHostname == "" && !logBase.HasSuffixField(logger.FieldRemoteID) {
+			if names, err := utils.ReceptorNames(certs[0].Extensions); err == nil && len(names) > 0 {
+				log = log.WithRemoteID(strings.Join(names, ","))
+			}
+		}
+
 		// Check pinned fingerprints if provided.
 		if err := verifyPinnedFingerprint(certs[0], pinnedFingerprints); err != nil {
-			logger.Error("%s", err)
+			log.Error("%s", err)
 
 			return err
 		}
@@ -449,7 +504,7 @@ func ReceptorVerifyFunc(tlscfg *tls.Config, pinnedFingerprints [][]byte, expecte
 		// Build verification options.
 		opts, err := buildVerifyOptions(tlscfg, verifyType, expectedHostname, expectedHostnameType)
 		if err != nil {
-			logger.Error("%s", err)
+			log.Error("%s", err)
 
 			return err
 		}
@@ -465,15 +520,15 @@ func ReceptorVerifyFunc(tlscfg *tls.Config, pinnedFingerprints [][]byte, expecte
 			if errors.As(err, &hostnameError) {
 				handledError = handleHostnameError(hostnameError)
 			}
-			logger.Error("RVF failed verify: %s\nRootCAs: %v\nServerName: %s", handledError, tlscfg.RootCAs, tlscfg.ServerName)
+			log.Error("RVF failed verify: %s\nRootCAs: %v\nServerName: %s", handledError, tlscfg.RootCAs, tlscfg.ServerName)
 
 			return handledError
 		}
 
 		// Verify Receptor node ID if required.
 		if expectedHostnameType == ExpectedHostnameTypeReceptor {
-			if err := verifyReceptorNodeID(certs[0], expectedHostname, logger); err != nil {
-				logger.Error("%s", err)
+			if err := verifyReceptorNodeID(certs[0], expectedHostname, log); err != nil {
+				log.Error("%s", err)
 
 				return err
 			}

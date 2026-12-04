@@ -1,0 +1,90 @@
+---
+name: CI
+
+on:  # yamllint disable-line rule:truthy
+  pull_request:  # yamllint disable-line rule:empty-values
+  push:
+    branches: [devel]
+
+# Deny by default; each job grants only the permissions its called workflow
+# needs. A reusable workflow can only downgrade these, so the caller must grant
+# at least what the callee requests.
+permissions: {}
+
+jobs:
+  build:
+    permissions:
+      contents: read
+    uses: ./.github/workflows/build.yml
+    with:
+      go-version: '1.25'
+
+  go:
+    needs: build
+    permissions:
+      contents: read
+    uses: ./.github/workflows/go.yml
+    with:
+      go-version: '1.25'
+    secrets:
+      PDE_ORG_RESULTS_UPLOAD_PASSWORD: ${{ secrets.PDE_ORG_RESULTS_UPLOAD_PASSWORD }}
+
+  python:
+    # Python tests use the receptor binary produced by build.yml.
+    needs: build
+    permissions:
+      contents: read
+    uses: ./.github/workflows/python.yml
+    with:
+      go-version: '1.25'
+
+  dependency-review:
+    # dependency-review needs the pull_request payload; skip on push:devel.
+    if: github.event_name == 'pull_request'
+    permissions:
+      contents: read
+    uses: ./.github/workflows/dependency_review.yml
+
+  codeql:
+    # CodeQL only ran on PRs to devel.
+    if: github.event_name != 'pull_request' || github.base_ref == 'devel'
+    permissions:
+      actions: read
+      contents: read
+      security-events: write
+    uses: ./.github/workflows/codeql-analysis.yml
+
+  gate:
+    name: CI gate
+    if: always()
+    needs: [build, go, python, dependency-review, codeql]
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check required workflows
+        env:
+          BUILD: ${{ needs.build.result }}
+          GO: ${{ needs.go.result }}
+          PYTHON: ${{ needs.python.result }}
+          DEP_REVIEW: ${{ needs.dependency-review.result }}
+          CODEQL: ${{ needs.codeql.result }}
+          # CodeQL is only expected to run on PRs targeting devel; elsewhere it
+          # is legitimately skipped.
+          CODEQL_EXPECTED: ${{ github.event_name == 'pull_request' && github.base_ref != 'devel' && 'skipped' || 'success' }}
+        run: |
+          rc=0
+          # Arguments: <name> <actual result> <space-separated allowed results>
+          check() {
+            case " $3 " in
+              *" $2 "*) ;;
+              *)
+                echo "::error::required workflow '$1' did not succeed (result: $2)"
+                rc=1
+                ;;
+            esac
+          }
+          check build "$BUILD" "success"
+          check go "$GO" "success"
+          check python "$PYTHON" "success"
+          check dependency-review "$DEP_REVIEW" "success skipped"
+          check codeql "$CODEQL" "$CODEQL_EXPECTED"
+          exit "$rc"

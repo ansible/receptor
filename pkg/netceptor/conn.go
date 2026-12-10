@@ -15,6 +15,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/ansible/receptor/pkg/logger"
 	"github.com/ansible/receptor/pkg/utils"
 	"github.com/quic-go/quic-go"
 	"github.com/quic-go/quic-go/qlog"
@@ -178,13 +179,36 @@ func (s *Netceptor) listen(ctx context.Context, service string, tlscfg *tls.Conf
 
 func (s *Netceptor) GetConfigForClientOverride(tlscfg *tls.Config) func(*tls.ClientHelloInfo) (*tls.Config, error) {
 	return func(hi *tls.ClientHelloInfo) (*tls.Config, error) {
-		clientTLSCfg := tlscfg.Clone()
-		remoteAdrr := hi.Conn.RemoteAddr().String()
-		remoteNode, _, err := utils.AddressToHostPort(remoteAdrr)
-		if err != nil {
-			return nil, err
+		// Without a connection there is no peer to verify against, so fail
+		// closed rather than returning a config that skips the Receptor
+		// certificate checks.
+		if hi.Conn == nil {
+			return nil, fmt.Errorf("TLS client hello without a connection")
 		}
-		clientTLSCfg.VerifyPeerCertificate = ReceptorVerifyFunc(tlscfg, [][]byte{}, remoteNode, ExpectedHostnameTypeReceptor, VerifyClient, s.Logger) //nolint:gosec // G123: custom peer verification is intentional
+		remoteAddr := hi.Conn.RemoteAddr()
+		if remoteAddr == nil {
+			return nil, fmt.Errorf("TLS client hello without a remote address")
+		}
+		// Compute the peer log fields once: when the peer is a Netceptor node
+		// this yields remote_id, otherwise remote_addr. The expected hostname
+		// then reuses the same address string rather than formatting it again.
+		peerFields := peerLogFields(remoteAddr)
+		remoteNode, ok := peerFields[logger.FieldRemoteID]
+		if !ok {
+			var err error
+			remoteNode, _, err = utils.AddressToHostPort(peerFields[logger.FieldRemoteAddr])
+			if err != nil {
+				return nil, err
+			}
+		}
+		// tlscfg is shared by every connection on this listener, but the
+		// VerifyPeerCertificate closure below is built from this peer's
+		// address. Clone so concurrent handshakes cannot race on the config or
+		// inherit another peer's callback, and clear GetConfigForClient on the
+		// copy because it is final for this connection.
+		clientTLSCfg := tlscfg.Clone()
+		clientTLSCfg.GetConfigForClient = nil
+		clientTLSCfg.VerifyPeerCertificate = ReceptorVerifyFunc(tlscfg, [][]byte{}, remoteNode, ExpectedHostnameTypeReceptor, VerifyClient, s.Logger.WithExtraSuffix(peerFields)) //nolint:gosec // G123: custom peer verification is intentional
 
 		return clientTLSCfg, nil
 	}
@@ -532,7 +556,12 @@ func (c *Conn) CloseConnection() error {
 	c.doneOnce.Do(func() {
 		close(c.doneChan)
 	})
-	c.s.Logger.Debug("closing connection from service %s to %s", c.pc.LocalService(), c.RemoteAddr().String())
+	remoteAddr := c.RemoteAddr()
+	log := c.s.Logger
+	if node, ok := remoteIDFromAddr(remoteAddr); ok {
+		log = log.WithRemoteID(node)
+	}
+	log.Debug("closing connection from service %s to %s", c.pc.LocalService(), remoteAddr.String())
 
 	return c.qc.CloseWithError(0, "normal close")
 }

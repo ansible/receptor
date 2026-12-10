@@ -1,6 +1,9 @@
 package netceptor
 
-import "fmt"
+import (
+	"fmt"
+	"net"
+)
 
 // Addr represents an endpoint address on the Netceptor network.
 type Addr struct {
@@ -32,4 +35,15 @@ func (a *Addr) SetNode(node string) {
 // SetNetwork sets the service variable.
 func (a *Addr) SetService(service string) {
 	a.service = service
+}
+
+// remoteIDFromAddr returns the Receptor node ID carried by addr when addr is a
+// Netceptor address with a known node, so callers can attach it as remote_id.
+func remoteIDFromAddr(addr net.Addr) (string, bool) {
+	receptorAddr, ok := addr.(Addr)
+	if !ok || receptorAddr.node == "" {
+		return "", false
+	}
+
+	return receptorAddr.node, true
 }

@@ -1739,7 +1739,7 @@ func TestGetConfigForClientOverride(t *testing.T) {
 		})
 	})
 
-	t.Run("client hello with nil connection causes panic", func(t *testing.T) {
+	t.Run("client hello with nil connection is rejected", func(t *testing.T) {
 		n := netceptor.New(context.Background(), "test-node")
 		t.Cleanup(func() {
 			n.Shutdown()
@@ -1749,9 +1749,31 @@ func TestGetConfigForClientOverride(t *testing.T) {
 		clientHello := &tls.ClientHelloInfo{Conn: nil}
 		overrideFunc := n.GetConfigForClientOverride(originalConfig)
 
-		assert.Panics(t, func() {
-			overrideFunc(clientHello)
+		assert.NotPanics(t, func() {
+			resultConfig, err := overrideFunc(clientHello)
+			if err == nil {
+				t.Error("Expected an error for a client hello without a connection")
+			}
+			if resultConfig != nil {
+				t.Error("Expected no config when the client hello has no connection")
+			}
 		})
+	})
+
+	t.Run("client hello with nil remote address is rejected", func(t *testing.T) {
+		n, clientHello, _, mockConn, _ := testSetup(t)
+		mockConn.EXPECT().RemoteAddr().Return(nil)
+
+		originalConfig := &tls.Config{ClientAuth: tls.RequireAndVerifyClientCert}
+		overrideFunc := n.GetConfigForClientOverride(originalConfig)
+
+		resultConfig, err := overrideFunc(clientHello)
+		if err == nil {
+			t.Error("Expected an error for a client hello without a remote address")
+		}
+		if resultConfig != nil {
+			t.Error("Expected no config when the client hello has no remote address")
+		}
 	})
 }
 

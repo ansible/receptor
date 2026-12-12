@@ -95,7 +95,7 @@ kubectl:
 		chmod 0700 $(KUBECTL_BINARY); \
 	fi
 
-GOLANGCI_LINT_VERSION ?= v2.12.2
+GOLANGCI_LINT_VERSION ?= v2.16.0
 GOLANGCI_LINT_BINARY := $(shell go env GOPATH)/bin/golangci-lint
 
 lint:

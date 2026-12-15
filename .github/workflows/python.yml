@@ -1,51 +1,35 @@
 ---
-name: Codecov
+name: Python
 
 on:  # yamllint disable-line rule:truthy
-  pull_request:  # yamllint disable-line rule:empty-values
-  push:
-    branches: [devel]
+  workflow_call:  # yamllint disable-line rule:empty-values
+    inputs:
+      go-version:
+        type: string
+        description: The Go version used to build the receptor binary.
+        required: true
 
 env:
-  DESIRED_GO_VERSION: '1.25'
   DESIRED_PYTHON_VERSION: '3.12'
 
 jobs:
-  go_test_coverage:
-    name: go test coverage
+  python-coverage:
+    name: python coverage
     runs-on: ubuntu-latest
-    strategy:
-      fail-fast: false
     steps:
       - name: Checkout
         uses: actions/checkout@v7
         with:
           fetch-depth: 0
 
-      - name: Set up Go
-        uses: actions/setup-go@v7
+      - name: Download receptor binary
+        uses: actions/download-artifact@v8
         with:
-          go-version: ${{ env.DESIRED_GO_VERSION }}
+          name: receptor-${{ inputs.go-version }}
+          path: .
 
-      - name: build and install receptor
-        run: |
-          make build-all
-          sudo cp ./receptor /usr/local/bin/receptor
-
-      - name: Download kind binary
-        run: curl --proto '=https' --tlsv1.2 -Lo ./kind https://kind.sigs.k8s.io/dl/latest/kind-linux-amd64 && chmod +x ./kind
-
-      - name: Create k8s cluster
-        run: ./kind create cluster --wait 60s
-
-      - name: Wait for nodes to be ready
-        run: kubectl wait --for=condition=Ready nodes --all --timeout=60s
-
-      - name: Interact with the cluster
-        run: kubectl get nodes
-
-      - name: Run receptor tests with coverage
-        run: make coverage
+      - name: Set executable bit on the receptor binary
+        run: chmod +x ./receptor
 
       - name: Set up nox
         uses: wntrblm/nox@2026.10.20
@@ -95,22 +79,6 @@ jobs:
           print('Merged receptor-python-worker coverage into receptorctl_coverage.xml')
           EOF
 
-      - name: SonarCube Static Scans (on push)
-        uses: SonarSource/sonarqube-scan-action@v7
-        if: github.event_name == 'push' && github.repository == 'ansible/receptor'
-        env:
-          SONAR_TOKEN: ${{ secrets[format('{0}', vars.SONAR_TOKEN_SECRET_NAME)] }}
-        with:
-          args: >
-            -Dsonar.go.coverage.reportPaths=coverage.txt
-            -Dsonar.python.coverage.reportPaths=receptorctl/receptorctl_coverage.xml,receptor-python-worker/python_worker_coverage.xml
-
-      - name: Upload Code Coverage Report from Receptor Unit Tests
-        uses: actions/upload-artifact@v7
-        with:
-          name: receptor-coverage-report
-          path: coverage.txt
-
       - name: Save off PR Number
         run: echo "PR ${{ github.event.number }}" > pr_number.txt
 
@@ -119,16 +87,6 @@ jobs:
         with:
           name: pr_number
           path: pr_number.txt
-
-      - name: get k8s logs
-        if: ${{ failure() }}
-        run: .github/workflows/artifact-k8s-logs.sh
-
-      - name: Archive receptor binary
-        uses: actions/upload-artifact@v7
-        with:
-          name: receptor
-          path: /usr/local/bin/receptor
 
       - name: Upload Code Coverage Report from Receptorctl Unit Tests
         uses: actions/upload-artifact@v7
@@ -141,3 +99,35 @@ jobs:
         with:
           name: python-worker-coverage-report
           path: receptor-python-worker/python_worker_coverage.xml
+
+  receptorctl:
+    name: Run receptorctl tests${{ '' }}  # Nest jobs under the same sidebar category
+    strategy:
+      fail-fast: false
+      matrix:
+        python-version:
+          # NOTE: The highest and the lowest versions come
+          # NOTE: first as their statuses are most likely to
+          # NOTE: signal problems early:
+          - 3.12
+          - 3.11
+          - "3.10"
+    uses: ./.github/workflows/reusable-nox.yml
+    with:
+      python-version: ${{ matrix.python-version }}
+      session: tests-${{ matrix.python-version }}
+      download-receptor: true
+      go-version: ${{ inputs.go-version }}
+
+  lint-receptorctl:
+    name: Lint receptorctl${{ '' }}  # Nest jobs under the same sidebar category
+    strategy:
+      fail-fast: false
+      matrix:
+        session:
+          - check_style
+          - check_format
+    uses: ./.github/workflows/reusable-nox.yml
+    with:
+      python-version: '3.12'
+      session: ${{ matrix.session }}

@@ -14,7 +14,7 @@ name: "CodeQL"
 
 on:  # yamllint disable-line rule:truthy
   push:
-    branches: ["devel", release_*]
+    branches: ["devel", "release_*"]
   pull_request:
     # The branches below must be a subset of the branches above
     branches: ["devel"]

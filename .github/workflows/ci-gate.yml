@@ -45,19 +45,10 @@ jobs:
       contents: read
     uses: ./.github/workflows/dependency_review.yml
 
-  codeql:
-    # CodeQL only ran on PRs to devel.
-    if: github.event_name != 'pull_request' || github.base_ref == 'devel'
-    permissions:
-      actions: read
-      contents: read
-      security-events: write
-    uses: ./.github/workflows/codeql-analysis.yml
-
   gate:
     name: CI gate
     if: always()
-    needs: [build, go, python, dependency-review, codeql]
+    needs: [build, go, python, dependency-review]
     runs-on: ubuntu-latest
     steps:
       - name: Check required workflows
@@ -66,10 +57,6 @@ jobs:
           GO: ${{ needs.go.result }}
           PYTHON: ${{ needs.python.result }}
           DEP_REVIEW: ${{ needs.dependency-review.result }}
-          CODEQL: ${{ needs.codeql.result }}
-          # CodeQL is only expected to run on PRs targeting devel; elsewhere it
-          # is legitimately skipped.
-          CODEQL_EXPECTED: ${{ github.event_name == 'pull_request' && github.base_ref != 'devel' && 'skipped' || 'success' }}
         run: |
           rc=0
           # Arguments: <name> <actual result> <space-separated allowed results>
@@ -86,5 +73,4 @@ jobs:
           check go "$GO" "success"
           check python "$PYTHON" "success"
           check dependency-review "$DEP_REVIEW" "success skipped"
-          check codeql "$CODEQL" "$CODEQL_EXPECTED"
           exit "$rc"

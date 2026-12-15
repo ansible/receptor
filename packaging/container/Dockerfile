@@ -1,4 +1,4 @@
-FROM registry.access.redhat.com/ubi9/ubi:9.9-1796766406@sha256:737372cd5a3c4df27e642c932737787c1374241ba616b1dea5277e1a8264f252 AS builder
+FROM registry.access.redhat.com/ubi9/ubi:9.9-1797314815@sha256:27cd4d7a9fb967d498008b5d1691b4d867d2c391d5e1a55bdfd36c8b3164a83b AS builder
 ARG VERSION
 
 RUN dnf -y update && \
@@ -9,7 +9,7 @@ ADD source.tar.gz /source
 WORKDIR /source
 RUN make VERSION=${VERSION}
 
-FROM registry.access.redhat.com/ubi9/ubi:9.9-1796766406@sha256:737372cd5a3c4df27e642c932737787c1374241ba616b1dea5277e1a8264f252
+FROM registry.access.redhat.com/ubi9/ubi:9.9-1797314815@sha256:27cd4d7a9fb967d498008b5d1691b4d867d2c391d5e1a55bdfd36c8b3164a83b
 ARG VERSION
 
 LABEL license="ASL2"

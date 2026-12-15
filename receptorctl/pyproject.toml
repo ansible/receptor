@@ -21,7 +21,7 @@ Repository = "https://github.com/ansible/receptor"
 Issues = "https://github.com/ansible/receptor/issues"
 
 [build-system]
-requires = ["setuptools>=75.3.2", "setuptools-scm>=7.1.0"]
+requires = ["setuptools>=84.1.0", "setuptools-scm>=7.1.0"]
 build-backend = "setuptools.build_meta"
 
 [tool.setuptools_scm]

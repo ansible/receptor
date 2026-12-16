@@ -2896,3 +2896,62 @@ func TestRemoteWorkStdoutWriteErrorLogCarriesRemoteID(t *testing.T) {
 	env.cancel()
 	env.wait()
 }
+
+// TestMonitorRemoteMissingExtraData covers the early return in both remote
+// monitors when the unit status carries no RemoteExtraData: there is no peer
+// to attribute the line to, so it uses the base logger.
+func TestMonitorRemoteMissingExtraData(t *testing.T) {
+	t.Run("status monitor", func(t *testing.T) {
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		ctrl := gomock.NewController(t)
+		logBuf := &bytes.Buffer{}
+		_, bwu, _ := newRemoteMonitorTestUnit(t, ctx, ctrl, logBuf)
+		bwu.SetStatusExtraData(nil)
+
+		mw := &utils.JobContext{}
+		mw.NewJob(ctx, 1, false)
+
+		workceptor.MonitorRemoteStatusForTest(bwu, mw, false)
+
+		if !strings.Contains(logBuf.String(), "remote ExtraData missing") {
+			t.Errorf("expected missing ExtraData log, got: %q", logBuf.String())
+		}
+	})
+
+	t.Run("stdout monitor", func(t *testing.T) {
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		ctrl := gomock.NewController(t)
+		logBuf := &bytes.Buffer{}
+		_, bwu, _ := newRemoteMonitorTestUnit(t, ctx, ctrl, logBuf)
+		bwu.SetStatusExtraData(nil)
+
+		mw := &utils.JobContext{}
+		mw.NewJob(ctx, 1, false)
+
+		workceptor.MonitorRemoteStdoutForTest(bwu, mw)
+
+		if !strings.Contains(logBuf.String(), "remote ExtraData missing") {
+			t.Errorf("expected missing ExtraData log, got: %q", logBuf.String())
+		}
+	})
+}
+
+// TestConnectionErrorWithoutRemoteNode covers handleConnectionError when the
+// unit status has no RemoteExtraData: remoteNode is empty and loggerFor falls
+// back to the base logger.
+func TestConnectionErrorWithoutRemoteNode(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	ctrl := gomock.NewController(t)
+	logBuf := &bytes.Buffer{}
+	_, bwu, _ := newRemoteMonitorTestUnit(t, ctx, ctrl, logBuf)
+	bwu.SetStatusExtraData(nil)
+
+	_ = workceptor.HandleConnectionErrorForTest(bwu, errors.New("connection boom"))
+
+	if !strings.Contains(logBuf.String(), "Connection to  failed with error: connection boom") {
+		t.Errorf("expected connection error log without remote node, got: %q", logBuf.String())
+	}
+}

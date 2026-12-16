@@ -20,6 +20,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/ansible/receptor/pkg/logger"
 	"github.com/ghjm/cmdline"
 	"github.com/google/shlex"
 	"github.com/spf13/viper"
@@ -313,7 +314,7 @@ func (cw *commandUnit) runCommand(cmd *exec.Cmd) error {
 // Start launches a job with given parameters.
 func (cw *commandUnit) Start() error {
 	level := cw.GetWorkceptor().nc.GetLogger().GetLogLevel()
-	levelName, _ := cw.GetWorkceptor().nc.GetLogger().LogLevelToName(level)
+	levelName, _ := logger.LogLevelToName(level)
 	cw.UpdateBasicStatus(WorkStatePending, "Launching command runner", 0)
 
 	// TODO: This is another place where we rely on a pre-built binary for testing.

@@ -17,7 +17,7 @@ jobs:
       contents: read
     uses: ./.github/workflows/build.yml
     with:
-      go-version: '1.25'
+      go-version: '1.25.14'
 
   go:
     needs: build
@@ -25,7 +25,7 @@ jobs:
       contents: read
     uses: ./.github/workflows/go.yml
     with:
-      go-version: '1.25'
+      go-version: '1.25.14'
     secrets:
       PDE_ORG_RESULTS_UPLOAD_PASSWORD: ${{ secrets.PDE_ORG_RESULTS_UPLOAD_PASSWORD }}
 
@@ -36,7 +36,7 @@ jobs:
       contents: read
     uses: ./.github/workflows/python.yml
     with:
-      go-version: '1.25'
+      go-version: '1.25.14'
 
   dependency-review:
     # dependency-review needs the pull_request payload; skip on push:devel.

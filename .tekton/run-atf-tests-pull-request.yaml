@@ -30,7 +30,7 @@ spec:
       - name: name
         value: aap-api-tests
       - name: bundle
-        value: quay.io/aap-ci/tekton-catalog/pipeline/test/aap-api-tests:0.1@sha256:455e3cc513538c6d9711f9e5684d8e701f396d02b69c2de51694f4367ae5791b
+        value: quay.io/aap-ci/tekton-catalog/pipeline/test/aap-api-tests:0.1@sha256:ba7860672d17a9dc9e446a0168c3ad9042539dfe4ad7b396b8d6155590c68a94
       - name: kind
         value: pipeline
       - name: secret

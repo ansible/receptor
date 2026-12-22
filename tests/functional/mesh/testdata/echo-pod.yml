@@ -4,7 +4,7 @@ kind: Pod
 spec:
   containers:
     - name: worker
-      image: centos:8
+      image: quay.io/centos/centos:stream9
       command:
         - bash
       args:

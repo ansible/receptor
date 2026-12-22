@@ -1,0 +1,12 @@
+---
+apiVersion: v1
+kind: Pod
+spec:
+  containers:
+    - name: worker
+      image: quay.io/centos/centos:stream9
+      command:
+        - bash
+      args:
+        - -c
+        - for i in {1..30}; do echo line $i; sleep 1; done

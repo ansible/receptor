@@ -88,9 +88,9 @@ Then the following commands to generate a fresh set of mocks:
 Kubernetes
 ^^^^^^^^^^
 
-Some of the tests require access to a Kubernetes cluster; these tests will load in the kubeconfig file located at ``$HOME/.kube/config``. One simple way to make these tests work is to start minikube locally before running ``make test``. See https://minikube.sigs.k8s.io/docs/start/ for more information about minikube.
+Some of the tests require access to a Kubernetes cluster. Running ``make test`` automatically prepares a local `kind <https://kind.sigs.k8s.io/>`_ cluster named ``receptor-test`` (downloading the ``kind`` binary if needed), writing its kubeconfig to a dedicated file (``/tmp/receptor-<username>-kubeconfig``) and pointing ``KUBECONFIG`` at it, so your ``$HOME/.kube/config`` is left untouched. This requires a working container runtime (docker or podman) and ``kubectl`` on your ``PATH``.
 
-To skip tests that depend on Kubernetes, set environment variable ``export SKIP_KUBE=1``.
+If no container runtime is available, the Kubernetes tests are skipped automatically. To always skip tests that depend on Kubernetes, set environment variable ``export SKIP_KUBE=1``.
 
 ^^^^^^^^^
 Execution

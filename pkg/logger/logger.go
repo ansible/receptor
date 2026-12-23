@@ -1,19 +1,36 @@
 package logger
 
 import (
+	"encoding/json"
 	"fmt"
 	"io"
 	"log"
+	"maps"
 	"os"
 	"strings"
-	"sync"
 	"sync/atomic"
+	"time"
 
 	"github.com/ghjm/cmdline"
 	"github.com/spf13/viper"
 )
 
 var logLevel atomic.Int32
+
+// logTimestampFormat matches the date/time layout produced by log.LstdFlags.
+// The timestamp is formatted by hand because the level label must come before
+// it, and the only way to do that with log.Logger's own flags is SetPrefix,
+// which is a separate, racy step from Printf. Creating the logger without
+// flags and writing level + timestamp + message in one Print keeps the whole
+// line atomic across goroutines.
+const logTimestampFormat = "2006/01/02 15:04:05"
+
+// Keys for the structured fields rendered after each log line.
+const (
+	FieldNodeID     = "node_id"
+	FieldRemoteID   = "remote_id"
+	FieldRemoteAddr = "remote_addr"
+)
 
 // Log level constants.
 const (
@@ -46,7 +63,6 @@ func GetLogLevelByName(logName string) (int, error) {
 	return 0, err
 }
 
-// This doesn't seem to be used anywhere.
 // GetLogLevel returns current log level.
 func GetLogLevel() int {
 	return int(logLevel.Load())
@@ -90,51 +106,63 @@ func GetRegisteredLogger() MessageFunc {
 }
 
 type ReceptorLogger struct {
-	log.Logger
-	m      sync.Mutex
-	Suffix map[string]string
+	logger *log.Logger
+	// suffix holds structured fields rendered after each log line. It is never
+	// written after construction, so it is safe to read from concurrent
+	// goroutines without synchronization.
+	suffix map[string]string
 }
 
-// NewReceptorLogger to instantiate a new logger object.
+// NewReceptorLogger instantiates a logger with no structured suffix. Use
+// WithExtraSuffix to attach fields such as node_id or remote_id.
 func NewReceptorLogger() *ReceptorLogger {
 	return &ReceptorLogger{
-		Logger: *log.New(os.Stdout, "", log.LstdFlags),
+		logger: log.New(os.Stdout, "", 0),
 	}
 }
 
-// NewReceptorLoggerWithSuffix to instantiate a new logger object with a new Suffix.
-func NewReceptorLoggerWithSuffix(suffix map[string]string) *ReceptorLogger {
-	logger := NewReceptorLogger()
-	logger.SetSuffix(suffix)
+// WithExtraSuffix returns a new logger that shares rl's underlying log.Logger
+// -- and therefore its writer and write mutex -- and carries rl's structured
+// suffix merged with the given fields. The receiver and rl's suffix map are not
+// modified, and the new logger owns a copy of the merged map, so it can be
+// shared safely by concurrent goroutines. Because the sink is shared, SetOutput
+// on any logger in the family affects all of them.
+func (rl *ReceptorLogger) WithExtraSuffix(fields map[string]string) *ReceptorLogger {
+	merged := maps.Clone(rl.suffix)
+	if merged == nil {
+		merged = make(map[string]string, len(fields))
+	}
+	maps.Copy(merged, fields)
 
-	return logger
+	return &ReceptorLogger{
+		logger: rl.logger,
+		suffix: merged,
+	}
 }
 
-// SetSuffix sets the suffix for the logger, overwriting any existing suffix.
-func (rl *ReceptorLogger) SetSuffix(suffix map[string]string) {
-	rl.m.Lock()
-	defer rl.m.Unlock()
-	rl.Suffix = suffix
+// WithRemoteID returns a logger that also carries remote_id. It keeps the field
+// key consistent across call sites.
+func (rl *ReceptorLogger) WithRemoteID(remoteID string) *ReceptorLogger {
+	return rl.WithExtraSuffix(map[string]string{FieldRemoteID: remoteID})
 }
 
-// UpdateSuffix allows adding suffix key/value pairs to an existing suffix.
-// If the key already exists, the value will be overwritten.
-// If the suffix is nil, it will be initialized.
-// This is useful for adding additional context to log messages when you want to keep the existing suffix key/value pairs.
-func (rl *ReceptorLogger) UpdateSuffix(suffix map[string]string) {
-	rl.m.Lock()
-	defer rl.m.Unlock()
-	if rl.Suffix == nil {
-		rl.Suffix = make(map[string]string)
-	}
-	for k, v := range suffix {
-		rl.Suffix[k] = v
-	}
+// HasSuffixField reports whether the logger already carries the given
+// structured field. Callers use it to avoid overwriting an identity that is
+// already known with a weaker, unverified one.
+func (rl *ReceptorLogger) HasSuffixField(key string) bool {
+	_, ok := rl.suffix[key]
+
+	return ok
+}
+
+// WithNodeID returns a logger that also carries node_id.
+func (rl *ReceptorLogger) WithNodeID(nodeID string) *ReceptorLogger {
+	return rl.WithExtraSuffix(map[string]string{FieldNodeID: nodeID})
 }
 
 // SetOutput sets the output destination for the logger.
 func (rl *ReceptorLogger) SetOutput(w io.Writer) {
-	rl.Logger.SetOutput(w)
+	rl.logger.SetOutput(w)
 }
 
 // SetShowTrace enables trace-level logging.
@@ -146,42 +174,42 @@ func (rl *ReceptorLogger) SetShowTrace(trace bool) {
 
 // GetLogLevel returns the log level.
 func (rl *ReceptorLogger) GetLogLevel() int {
-	return int(logLevel.Load())
+	return GetLogLevel()
 }
 
 // Error reports unexpected behavior, likely to result in termination.
 func (rl *ReceptorLogger) Error(format string, v ...interface{}) {
-	rl.Log(ErrorLevel, format, v...)
+	rl.log(ErrorLevel, format, v...)
 }
 
-// SanError reports unexpected behavior, likely to result in termination.
+// SanitizedError reports unexpected behavior, likely to result in termination.
 func (rl *ReceptorLogger) SanitizedError(format string, v ...interface{}) {
-	rl.SanitizedLog(ErrorLevel, format, v...)
+	rl.sanitizedLog(ErrorLevel, format, v...)
 }
 
 // Warning reports unexpected behavior, not necessarily resulting in termination.
 func (rl *ReceptorLogger) Warning(format string, v ...interface{}) {
-	rl.Log(WarningLevel, format, v...)
+	rl.log(WarningLevel, format, v...)
 }
 
 // SanitizedWarning reports unexpected behavior, not necessarily resulting in termination.
 func (rl *ReceptorLogger) SanitizedWarning(format string, v ...interface{}) {
-	rl.SanitizedLog(WarningLevel, format, v...)
+	rl.sanitizedLog(WarningLevel, format, v...)
 }
 
 // Info provides general purpose statements useful to end user.
 func (rl *ReceptorLogger) Info(format string, v ...interface{}) {
-	rl.Log(InfoLevel, format, v...)
+	rl.log(InfoLevel, format, v...)
 }
 
 // SanitizedInfo provides general purpose statements useful to end user.
 func (rl *ReceptorLogger) SanitizedInfo(format string, v ...interface{}) {
-	rl.SanitizedLog(InfoLevel, format, v...)
+	rl.sanitizedLog(InfoLevel, format, v...)
 }
 
 // Debug contains extra information helpful to developers.
 func (rl *ReceptorLogger) Debug(format string, v ...interface{}) {
-	rl.Log(DebugLevel, format, v...)
+	rl.log(DebugLevel, format, v...)
 }
 
 // Debug payload data.
@@ -213,118 +241,84 @@ func (rl *ReceptorLogger) DebugPayload(payloadDebug int, payload string, workUni
 
 // SanitizedDebug contains extra information helpful to developers.
 func (rl *ReceptorLogger) SanitizedDebug(format string, v ...interface{}) {
-	rl.SanitizedLog(DebugLevel, format, v...)
+	rl.sanitizedLog(DebugLevel, format, v...)
 }
 
 // Trace outputs detailed packet traversal.
 func (rl *ReceptorLogger) Trace(format string, v ...interface{}) {
-	rl.Log(TraceLevel, format, v...)
+	rl.log(TraceLevel, format, v...)
 }
 
 // SanitizedTrace outputs detailed packet traversal.
 func (rl *ReceptorLogger) SanitizedTrace(format string, v ...interface{}) {
-	rl.SanitizedLog(TraceLevel, format, v...)
+	rl.sanitizedLog(TraceLevel, format, v...)
 }
 
-// Log adds a prefix and prints a given log message.
-func (rl *ReceptorLogger) Log(level int, format string, v ...interface{}) {
+// output writes a formatted log line.
+func (rl *ReceptorLogger) output(levelName, msg string) {
+	now := time.Now().Format(logTimestampFormat)
+	rl.logger.Print(strings.ToUpper(levelName) + " " + now + " " + msg)
+}
+
+// log prepends level and timestamp then prints a given log message.
+func (rl *ReceptorLogger) log(level int, format string, v ...interface{}) {
 	if logger != nil {
 		logger(level, format, v...)
 
 		return
 	}
-	logLevelName, err := LogLevelToName(level)
-	if err != nil {
-		rl.Error("Log entry received with invalid level: %s\n", fmt.Sprintf(format, v...))
 
-		return
-	}
-	prefix := strings.ToUpper(logLevelName) + " "
-
-	if int(logLevel.Load()) >= level {
-		rl.SetPrefix(prefix)
-		format, v = rl.appendSuffix(format, v)
-		rl.Printf(format, v...)
-	}
+	rl.emit(level, false, format, v...)
 }
 
-func (rl *ReceptorLogger) appendSuffix(format string, v []interface{}) (string, []interface{}) {
-	if rl.Suffix != nil {
-		rl.m.Lock()
-		defer rl.m.Unlock()
-
-		var b strings.Builder
-		b.WriteString("{")
-		first := true
-		for k, val := range rl.Suffix {
-			if !first {
-				b.WriteString(",")
-			}
-			first = false
-			b.WriteString(`"`)
-			b.WriteString(k)
-			b.WriteString(`":"`)
-			b.WriteString(val)
-			b.WriteString(`"`)
-		}
-		b.WriteString("}")
-
-		format = strings.ReplaceAll(format, "\n", "") + " %s"
-		v = append(v, b.String())
-	}
-
-	return format, v
-}
-
-// SanitizedLog adds a prefix and prints a given log message.
-func (rl *ReceptorLogger) SanitizedLog(level int, format string, v ...interface{}) {
+// sanitizedLog prepends level and timestamp, strips embedded newlines, then
+// prints a given log message. Stripping here is the only place newlines are
+// removed; appendSuffix must not do it, or the sanitized and unsanitized paths
+// would collapse into one.
+func (rl *ReceptorLogger) sanitizedLog(level int, format string, v ...interface{}) {
 	if logger != nil {
 		logger(level, format, v...)
 
 		return
 	}
+
+	rl.emit(level, true, format, v...)
+}
+
+// emit formats and writes a single log line at the given level.
+func (rl *ReceptorLogger) emit(level int, sanitize bool, format string, v ...interface{}) {
 	logLevelName, err := LogLevelToName(level)
 	if err != nil {
-		message := fmt.Sprintf(format, v...)
-		sanMessage := strings.ReplaceAll(message, "\n", "")
-		rl.Error("Log entry received with invalid level: %s\n", sanMessage)
+		sanitized := strings.ReplaceAll(fmt.Sprintf(format, v...), "\n", "")
+		rl.Error("Log entry received with invalid level: %s\n", sanitized)
 
 		return
 	}
-	prefix := strings.ToUpper(logLevelName) + " "
 
-	if int(logLevel.Load()) >= level {
-		message, v := rl.appendSuffix(format, v)
-		message = fmt.Sprintf(message, v...)
-		sanMessage := strings.ReplaceAll(message, "\n", "")
-		rl.SetPrefix(prefix)
-		rl.Print(sanMessage)
+	if int(logLevel.Load()) < level {
+		return
 	}
+
+	msg := fmt.Sprintf(format, v...)
+	if sanitize {
+		msg = strings.ReplaceAll(msg, "\n", "")
+	}
+	rl.output(logLevelName, rl.appendSuffix(msg))
 }
 
-// GetLogLevelByName is a helper function for returning level associated with log
-// level string.
-func (rl *ReceptorLogger) GetLogLevelByName(logName string) (int, error) {
-	var err error
-	if val, hasKey := logLevelMap[strings.ToLower(logName)]; hasKey {
-		return val, nil
+// appendSuffix appends the logger's structured suffix to msg. It trims a
+// trailing newline so the JSON stays on the record's last line; embedded
+// newlines are left untouched, because stripping them is a security policy
+// that only the Sanitized* methods apply. Messages logged through Info/Debug
+// may therefore span multiple lines while still carrying the suffix.
+func (rl *ReceptorLogger) appendSuffix(msg string) string {
+	if len(rl.suffix) == 0 {
+		return msg
 	}
-	err = fmt.Errorf("%s is not a valid log level name", logName)
+	// Marshaling a map[string]string cannot fail.
+	b, _ := json.Marshal(rl.suffix)
 
-	return 0, err
-}
-
-// LogLevelToName takes an int and returns the corresponding log level name.
-func (rl *ReceptorLogger) LogLevelToName(logLevel int) (string, error) {
-	var err error
-	for k, v := range logLevelMap {
-		if v == logLevel {
-			return k, nil
-		}
-	}
-	err = fmt.Errorf("%d is not a valid log level", logLevel)
-
-	return "", err
+	return strings.TrimSuffix(msg, "\n") + " " + string(b)
 }
 
 type LoglevelCfg struct {

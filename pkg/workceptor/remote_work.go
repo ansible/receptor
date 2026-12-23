@@ -54,6 +54,51 @@ type remoteUnit struct {
 	logger *logger.ReceptorLogger
 }
 
+// baseLogger returns the logger bound at construction (carrying node_id), or
+// the netceptor logger as a fallback for units built without one. Units built
+// with neither get a fresh logger, which only happens in white-box tests.
+func (rw *remoteUnit) baseLogger() *logger.ReceptorLogger {
+	if rw.logger != nil {
+		return rw.logger
+	}
+	if w := rw.GetWorkceptor(); w != nil && w.nc != nil {
+		return w.nc.GetLogger()
+	}
+
+	return logger.NewReceptorLogger()
+}
+
+// remoteNode returns the node this unit talks to, or "" if the unit status
+// does not carry RemoteExtraData yet.
+func (rw *remoteUnit) remoteNode() string {
+	rw.GetStatusLock().RLock()
+	defer rw.GetStatusLock().RUnlock()
+
+	if red, ok := rw.GetStatusCopy().ExtraData.(*RemoteExtraData); ok {
+		return red.RemoteNode
+	}
+
+	return ""
+}
+
+// loggerFor returns a logger carrying node_id and, when remoteNode is known,
+// remote_id, so a line about a specific peer identifies it. Call sites that
+// already hold the remote node (for example from the status they just read)
+// use this directly; remoteLogger is the convenience form for the rest.
+func (rw *remoteUnit) loggerFor(remoteNode string) *logger.ReceptorLogger {
+	if remoteNode == "" {
+		return rw.baseLogger()
+	}
+
+	return rw.baseLogger().WithRemoteID(remoteNode)
+}
+
+// remoteLogger is loggerFor using the unit's current remote node. It reads the
+// status under lock, so it is for call sites that do not already have the node.
+func (rw *remoteUnit) remoteLogger() *logger.ReceptorLogger {
+	return rw.loggerFor(rw.remoteNode())
+}
+
 // RemoteExtraData is the content of the ExtraData JSON field for a remote work unit.
 type RemoteExtraData struct {
 	RemoteNode     string
@@ -132,8 +177,9 @@ func (rw *remoteUnit) clearStaleConnectionDetail() {
 // handleConnectionError logs the error and updates unit status. Returns true when the
 // error is fatal (crypto) and the caller should stop retrying.
 func (rw *remoteUnit) handleConnectionError(err error) bool {
-	rw.GetWorkceptor().nc.GetLogger().Info("Connection to %s failed with error: %s",
-		rw.Status().ExtraData.(*RemoteExtraData).RemoteNode, err)
+	remoteNode := rw.remoteNode()
+	log := rw.loggerFor(remoteNode)
+	log.Info("Connection to %s failed with error: %s", remoteNode, err)
 	errStr := err.Error()
 
 	detail := getCryptoErrorDetail(errStr)
@@ -147,7 +193,7 @@ func (rw *remoteUnit) handleConnectionError(err error) bool {
 			}
 		})
 		if shouldExit {
-			rw.GetWorkceptor().nc.GetLogger().Error("%s", detail)
+			log.Error("%s", detail)
 		}
 
 		return shouldExit
@@ -228,7 +274,7 @@ func (rw *remoteUnit) getConnectionAndRun(ctx context.Context, firstTimeSync boo
 		if conn != nil {
 			err := action(ctx, conn, reader)
 			if err != nil {
-				rw.GetWorkceptor().nc.GetLogger().Error("Error running action function: %s", err)
+				rw.remoteLogger().Error("Error running action function: %s", err)
 			}
 		} else {
 			failure()
@@ -296,7 +342,7 @@ func (rw *remoteUnit) StartRemoteUnit(ctx context.Context, conn net.Conn, reader
 	defer func() {
 		err := closeFile(stdin)
 		if err != nil {
-			rw.GetWorkceptor().nc.GetLogger().Error("Error closing %s: %s", path.Join(rw.UnitDir(), "stdin"), err)
+			rw.loggerFor(red.RemoteNode).Error("Error closing %s: %s", path.Join(rw.UnitDir(), "stdin"), err)
 		}
 	}()
 	_, err = io.Copy(conn, stdin)
@@ -400,7 +446,7 @@ func (rw *remoteUnit) monitorRemoteStatus(mw *utils.JobContext, forRelease bool)
 	status := rw.Status()
 	red, ok := status.ExtraData.(*RemoteExtraData)
 	if !ok {
-		rw.GetWorkceptor().nc.GetLogger().Error(errMsgRemoteExtraDataMissing)
+		rw.baseLogger().Error(errMsgRemoteExtraDataMissing)
 
 		return
 	}
@@ -428,10 +474,10 @@ func (rw *remoteUnit) monitorRemoteStatus(mw *utils.JobContext, forRelease bool)
 		_, err := fmt.Fprintf(conn, "work status %s\n", remoteUnitID)
 		if err != nil {
 			rw.surfaceRetryableError(err.Error())
-			rw.GetWorkceptor().nc.GetLogger().Debug("Write error sending to %s: %s\n", remoteUnitID, err)
+			rw.loggerFor(remoteNode).Debug("Write error sending to %s: %s\n", remoteUnitID, err)
 			cerr := closeConn(conn)
 			if cerr != nil {
-				rw.GetWorkceptor().nc.GetLogger().Error("Error closing connection to remote work unit %s: %s", remoteUnitID, cerr)
+				rw.loggerFor(remoteNode).Error("Error closing connection to remote work unit %s: %s", remoteUnitID, cerr)
 			}
 			conn = nil
 
@@ -440,10 +486,10 @@ func (rw *remoteUnit) monitorRemoteStatus(mw *utils.JobContext, forRelease bool)
 		status, err := utils.ReadStringContext(mw, reader, '\n')
 		if err != nil {
 			rw.surfaceRetryableError(err.Error())
-			rw.GetWorkceptor().nc.GetLogger().Debug("Read error reading from %s: %s\n", remoteNode, err)
+			rw.loggerFor(remoteNode).Debug("Read error reading from %s: %s\n", remoteNode, err)
 			cerr := closeConn(conn)
 			if cerr != nil {
-				rw.GetWorkceptor().nc.GetLogger().Error("Error closing connection from node %s: %s", remoteNode, cerr)
+				rw.loggerFor(remoteNode).Error("Error closing connection from node %s: %s", remoteNode, cerr)
 			}
 			conn = nil
 
@@ -451,7 +497,7 @@ func (rw *remoteUnit) monitorRemoteStatus(mw *utils.JobContext, forRelease bool)
 		}
 		if status[:5] == "ERROR" {
 			if strings.Contains(status, "unknown work unit") {
-				rw.GetWorkceptor().nc.GetLogger().Debug("Work unit %s on node %s is gone.\n", remoteUnitID, remoteNode)
+				rw.loggerFor(remoteNode).Debug("Work unit %s on node %s is gone.\n", remoteUnitID, remoteNode)
 				rw.UpdateFullStatus(func(status *StatusFileData) {
 					status.State = WorkStateFailed
 					status.Detail = "Remote work unit is gone"
@@ -459,21 +505,21 @@ func (rw *remoteUnit) monitorRemoteStatus(mw *utils.JobContext, forRelease bool)
 
 				return
 			}
-			rw.GetWorkceptor().nc.GetLogger().Error("Remote error: %s\n", strings.TrimRight(status[6:], "\n"))
+			rw.loggerFor(remoteNode).Error("Remote error: %s\n", strings.TrimRight(status[6:], "\n"))
 
 			return
 		}
 		si := StatusFileData{}
 		err = json.Unmarshal([]byte(status), &si)
 		if err != nil {
-			rw.GetWorkceptor().nc.GetLogger().Error("Error unmarshalling JSON: %s\n", status)
+			rw.loggerFor(remoteNode).Error("Error unmarshalling JSON: %s\n", status)
 
 			return
 		}
 		// Adoption assumes the remote unit is already underway; we never submitted it, so a
 		// pending remote will never be started by anyone and the adoption cannot succeed.
 		if adopted && si.State == WorkStatePending {
-			rw.GetWorkceptor().nc.GetLogger().Error("Adopted work unit %s on node %s has not started.\n", remoteUnitID, remoteNode)
+			rw.loggerFor(remoteNode).Error("Adopted work unit %s on node %s has not started.\n", remoteUnitID, remoteNode)
 			rw.UpdateFullStatus(func(status *StatusFileData) {
 				status.State = WorkStateFailed
 				status.Detail = "Adopted remote work unit was never started"
@@ -493,7 +539,7 @@ func (rw *remoteUnit) monitorRemoteStatus(mw *utils.JobContext, forRelease bool)
 		if updateErr != nil {
 			writeStatusFailures++
 			if writeStatusFailures > 3 {
-				rw.GetWorkceptor().nc.GetLogger().Error("Exceeded retries for updating status file for work unit %s", rw.ID())
+				rw.loggerFor(remoteNode).Error("Exceeded retries for updating status file for work unit %s", rw.ID())
 
 				return
 			}
@@ -516,7 +562,7 @@ func (rw *remoteUnit) monitorRemoteStdout(mw *utils.JobContext) {
 	status := rw.Status()
 	red, ok := status.ExtraData.(*RemoteExtraData)
 	if !ok {
-		rw.GetWorkceptor().nc.GetLogger().Error(errMsgRemoteExtraDataMissing)
+		rw.baseLogger().Error(errMsgRemoteExtraDataMissing)
 
 		return
 	}
@@ -528,11 +574,11 @@ func (rw *remoteUnit) monitorRemoteStdout(mw *utils.JobContext) {
 	}
 	if err != nil {
 		if rw.IsReleased() || mw.Err() != nil {
-			rw.GetWorkceptor().nc.GetLogger().Debug("Stopped opening stdout file %s: %s\n", rw.StdoutFileName(), err)
+			rw.loggerFor(remoteNode).Debug("Stopped opening stdout file %s: %s\n", rw.StdoutFileName(), err)
 
 			return
 		}
-		rw.GetWorkceptor().nc.GetLogger().Error("Could not open stdout file %s: %s\n", rw.StdoutFileName(), err)
+		rw.loggerFor(remoteNode).Error("Could not open stdout file %s: %s\n", rw.StdoutFileName(), err)
 
 		return
 	}
@@ -548,11 +594,11 @@ func (rw *remoteUnit) monitorRemoteStdout(mw *utils.JobContext) {
 		err := rw.Load()
 		if err != nil {
 			if rw.IsReleased() || mw.Err() != nil {
-				rw.GetWorkceptor().nc.GetLogger().Debug("Stopped reading status file %s: %s\n", rw.StatusFileName(), err)
+				rw.loggerFor(remoteNode).Debug("Stopped reading status file %s: %s\n", rw.StatusFileName(), err)
 
 				return
 			}
-			rw.GetWorkceptor().nc.GetLogger().Error("Could not read status file %s: %s\n", rw.StatusFileName(), err)
+			rw.loggerFor(remoteNode).Error("Could not read status file %s: %s\n", rw.StatusFileName(), err)
 
 			return
 		}
@@ -567,7 +613,7 @@ func (rw *remoteUnit) monitorRemoteStdout(mw *utils.JobContext) {
 				if conn != nil {
 					cerr := closeConn(conn)
 					if cerr != nil {
-						rw.GetWorkceptor().nc.GetLogger().Error("Error closing connection to %s: %s", remoteUnitID, cerr)
+						rw.loggerFor(remoteNode).Error("Error closing connection to %s: %s", remoteUnitID, cerr)
 					}
 				}
 			}()
@@ -582,7 +628,7 @@ func (rw *remoteUnit) monitorRemoteStdout(mw *utils.JobContext) {
 			if red.SignWork {
 				signature, err := rw.GetWorkceptor().createSignature(red.RemoteNode)
 				if err != nil {
-					rw.GetWorkceptor().nc.GetLogger().Error("could not create signature to get results")
+					rw.loggerFor(remoteNode).Error("could not create signature to get results")
 
 					return
 				}
@@ -590,25 +636,25 @@ func (rw *remoteUnit) monitorRemoteStdout(mw *utils.JobContext) {
 			}
 			wscBytes, err := marshalWorkResultsCommand(workSubmitCmd)
 			if err != nil {
-				rw.GetWorkceptor().nc.GetLogger().Error("error constructing work results command: %s", err)
+				rw.loggerFor(remoteNode).Error("error constructing work results command: %s", err)
 
 				return
 			}
 			wscBytes = append(wscBytes, '\n')
 			_, err = writeWorkResultsCommand(conn, wscBytes)
 			if err != nil {
-				rw.GetWorkceptor().nc.GetLogger().Warning("Write error sending to %s: %s\n", remoteNode, err)
+				rw.loggerFor(remoteNode).Warning("Write error sending to %s: %s\n", remoteNode, err)
 
 				continue
 			}
 			status, err := utils.ReadStringContext(mw, reader, '\n')
 			if err != nil {
-				rw.GetWorkceptor().nc.GetLogger().Warning("Read error reading from %s: %s\n", remoteNode, err)
+				rw.loggerFor(remoteNode).Warning("Read error reading from %s: %s\n", remoteNode, err)
 
 				continue
 			}
 			if !strings.Contains(status, "Streaming results") {
-				rw.GetWorkceptor().nc.GetLogger().Warning("Remote node %s did not stream results for unit %s (signwork=%v): %s\n",
+				rw.loggerFor(remoteNode).Warning("Remote node %s did not stream results for unit %s (signwork=%v): %s\n",
 					remoteNode, red.RemoteUnitID, red.SignWork, strings.TrimSpace(status))
 
 				continue
@@ -616,18 +662,18 @@ func (rw *remoteUnit) monitorRemoteStdout(mw *utils.JobContext) {
 			stdout, err := os.OpenFile(rw.StdoutFileName(), os.O_CREATE+os.O_APPEND+os.O_WRONLY, 0o600)
 			if err != nil {
 				if rw.IsReleased() || mw.Err() != nil {
-					rw.GetWorkceptor().nc.GetLogger().Debug("Stopped opening stdout file %s: %s\n", rw.StdoutFileName(), err)
+					rw.loggerFor(remoteNode).Debug("Stopped opening stdout file %s: %s\n", rw.StdoutFileName(), err)
 
 					return
 				}
-				rw.GetWorkceptor().nc.GetLogger().Error("Could not open stdout file %s: %s\n", rw.StdoutFileName(), err)
+				rw.loggerFor(remoteNode).Error("Could not open stdout file %s: %s\n", rw.StdoutFileName(), err)
 
 				return
 			}
 			defer func() {
 				err := closeFile(stdout)
 				if err != nil {
-					rw.GetWorkceptor().nc.GetLogger().Error("Error closing %s: %s", rw.StdoutFileName(), err)
+					rw.loggerFor(remoteNode).Error("Error closing %s: %s", rw.StdoutFileName(), err)
 				}
 			}()
 			doneChan := make(chan struct{})
@@ -644,7 +690,7 @@ func (rw *remoteUnit) monitorRemoteStdout(mw *utils.JobContext) {
 					}
 					cerr := closeConn(conn)
 					if cerr != nil {
-						rw.GetWorkceptor().nc.GetLogger().Error("Error closing connection to %s: %s", remoteUnitID, cerr)
+						rw.loggerFor(remoteNode).Error("Error closing connection to %s: %s", remoteUnitID, cerr)
 					}
 
 					return
@@ -666,11 +712,11 @@ func (rw *remoteUnit) monitorRemoteStdout(mw *utils.JobContext) {
 				if rw.IsReleased() || mw.Err() != nil {
 					// Cancelling or releasing closed the stream on purpose; the
 					// copy error is expected.
-					rw.GetWorkceptor().nc.GetLogger().Debug("Stopped copying to stdout file %s: %s\n", rw.StdoutFileName(), errmsg)
+					rw.loggerFor(remoteNode).Debug("Stopped copying to stdout file %s: %s\n", rw.StdoutFileName(), errmsg)
 
 					continue
 				}
-				rw.GetWorkceptor().nc.GetLogger().Warning("Could not copy to stdout file %s: %s\n", rw.StdoutFileName(), errmsg)
+				rw.loggerFor(remoteNode).Warning("Could not copy to stdout file %s: %s\n", rw.StdoutFileName(), errmsg)
 
 				continue
 			}
@@ -746,7 +792,7 @@ func (rw *remoteUnit) runAndMonitor(mw *utils.JobContext, forRelease bool, actio
 			if forRelease {
 				err := rw.BaseWorkUnitForWorkUnit.Release(false)
 				if err != nil {
-					rw.GetWorkceptor().nc.GetLogger().Error("Error releasing unit %s: %s", rw.UnitDir(), err)
+					rw.remoteLogger().Error("Error releasing unit %s: %s", rw.UnitDir(), err)
 				}
 			} else {
 				rw.monitorRemoteUnit(ctx)
@@ -849,7 +895,7 @@ func (rw *remoteUnit) cancelOrRelease(release bool, force bool) error {
 			return rw.cancelOrReleaseRemoteUnit(ctx, conn, reader, true)
 		})
 		if err != nil {
-			rw.GetWorkceptor().nc.GetLogger().Error("Error with connect and run: %s", err)
+			rw.remoteLogger().Error("Error with connect and run: %s", err)
 		}
 
 		return rw.BaseWorkUnitForWorkUnit.Release(true)

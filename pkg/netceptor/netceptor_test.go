@@ -3,6 +3,7 @@ package netceptor
 import (
 	"bytes"
 	"context"
+	"crypto/tls"
 	"fmt"
 	"log"
 	"os"
@@ -12,6 +13,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/ansible/receptor/pkg/logger"
 	"github.com/ansible/receptor/tests/utils"
 	"github.com/prep/socketpair"
 	"github.com/quic-go/quic-go"
@@ -1312,8 +1314,8 @@ func createExistingConnectionWithContext(s *Netceptor, remoteNodeID string, ctx 
 		WriteChan:        make(chan []byte),
 		Cost:             1.0,
 		lastReceivedLock: &sync.RWMutex{},
-		logger:           s.Logger,
 	}
+	existingConn.logger.Store(s.Logger)
 
 	s.connLock.Lock()
 	if s.connections == nil {
@@ -1493,8 +1495,8 @@ func TestProtoWriterDoesNotDropBufferedMessagesOnContextCancel(t *testing.T) {
 		ReadChan:         make(chan []byte),
 		WriteChan:        make(chan []byte, bufSize),
 		lastReceivedLock: &sync.RWMutex{},
-		logger:           s.Logger,
 	}
+	ci.logger.Store(s.Logger)
 
 	protoWriterDone := make(chan struct{})
 	go func() {
@@ -1555,8 +1557,8 @@ func TestProtoWriterLogsDroppedMessagesOnContextCancel(t *testing.T) {
 		ReadChan:         make(chan []byte),
 		WriteChan:        make(chan []byte, bufSize),
 		lastReceivedLock: &sync.RWMutex{},
-		logger:           s.Logger,
 	}
+	ci.logger.Store(s.Logger)
 
 	protoWriterDone := make(chan struct{})
 	go func() {
@@ -1606,8 +1608,8 @@ func TestWriteChanBufferDecouplesSendersFromProtoWriter(t *testing.T) {
 		ReadChan:         make(chan []byte),
 		WriteChan:        make(chan []byte, bufferSize),
 		lastReceivedLock: &sync.RWMutex{},
-		logger:           s.Logger,
 	}
+	ci.logger.Store(s.Logger)
 	go ci.protoWriter(sess)
 
 	blocked := 0
@@ -1866,4 +1868,119 @@ func TestServiceAdvertisementDebugLogCarriesRemoteID(t *testing.T) {
 	session.recvData <- msg
 
 	logCapture.WaitFor(t, 5*time.Second, "Received service advertisement", `"remote_id":"peer-node"`)
+}
+
+// TestConnInfoLoggerPanicsBeforeSet locks in the fail-loud guard: a connInfo
+// whose logger was never stored must not silently log to a different sink.
+func TestConnInfoLoggerPanicsBeforeSet(t *testing.T) {
+	defer func() {
+		if recover() == nil {
+			t.Error("expected connLogger to panic before the logger was set")
+		}
+	}()
+
+	(&connInfo{}).connLogger()
+}
+
+// TestGetClientTLSConfigAddsRemoteIDForReceptorHost covers the per-peer logger
+// used by the client-side certificate verification callback.
+func TestGetClientTLSConfigAddsRemoteIDForReceptorHost(t *testing.T) {
+	s := New(context.Background(), "test-node")
+	t.Cleanup(func() { s.Shutdown() })
+
+	s.clientTLSConfigs["cfg"] = &tls.Config{InsecureSkipVerify: false}
+	s.clientPinnedFingerprints["cfg"] = nil
+
+	tlscfg, err := s.GetClientTLSConfig("cfg", "peer-node", ExpectedHostnameTypeReceptor)
+	if err != nil {
+		t.Fatalf("GetClientTLSConfig: %v", err)
+	}
+	if tlscfg.VerifyPeerCertificate == nil {
+		t.Error("expected VerifyPeerCertificate to be set")
+	}
+	if !tlscfg.InsecureSkipVerify {
+		t.Error("expected Receptor hostname type to skip the standard hostname check")
+	}
+}
+
+// TestPrintRoutingTableBelowInfoLevel covers the early return that keeps the
+// routing-table dump quiet unless Info logging is enabled.
+func TestPrintRoutingTableBelowInfoLevel(t *testing.T) {
+	origLevel := logger.GetLogLevel()
+	t.Cleanup(func() { logger.SetGlobalLogLevel(origLevel) })
+	logger.SetGlobalLogLevel(logger.WarningLevel)
+
+	s := New(context.Background(), "test-node")
+	t.Cleanup(func() { s.Shutdown() })
+
+	// Must return before touching the maps, which are unsynchronized here.
+	s.printRoutingTable()
+}
+
+// TestRunProtocolLogsMalformedMessages drives the defensive error branches of
+// the protocol loop with crafted messages.
+func TestRunProtocolLogsMalformedMessages(t *testing.T) {
+	establishedCases := []struct {
+		name    string
+		message func(t *testing.T, s *Netceptor, session *mockBackendSession)
+		want    string
+	}{
+		{
+			name: "data message fails to translate",
+			message: func(t *testing.T, s *Netceptor, session *mockBackendSession) {
+				session.recvData <- []byte{MsgTypeData, 0xff}
+			},
+			want: "Error translating data to message struct",
+		},
+		{
+			name: "routing update is not JSON",
+			message: func(t *testing.T, s *Netceptor, session *mockBackendSession) {
+				session.recvData <- append([]byte{MsgTypeRoute}, []byte("not-json")...)
+			},
+			want: "Error unpacking routing update",
+		},
+		{
+			name: "service advertisement is not JSON",
+			message: func(t *testing.T, s *Netceptor, session *mockBackendSession) {
+				session.recvData <- append([]byte{MsgTypeServiceAdvertisement}, []byte("not-json")...)
+			},
+			want: "Error handling service advertisement",
+		},
+		{
+			name: "unknown message type",
+			message: func(t *testing.T, s *Netceptor, session *mockBackendSession) {
+				session.recvData <- []byte{0x7f}
+			},
+			want: "Unknown message type",
+		},
+	}
+
+	for _, tc := range establishedCases {
+		t.Run(tc.name, func(t *testing.T) {
+			s, session, logCapture := startEstablishedMockPeer(t, "test-node", "peer-node")
+
+			tc.message(t, s, session)
+
+			logCapture.WaitFor(t, 5*time.Second, tc.want)
+		})
+	}
+
+	t.Run("rejection before handshake", func(t *testing.T) {
+		s, logCapture := createNetceptorWithLogCapture(t, "test-node")
+		session := newMockBackendSession()
+		session.recvData <- []byte{MsgTypeReject}
+
+		bi := &BackendInfo{
+			connectionCost: 1.0,
+			nodeCost:       map[string]float64{},
+		}
+		if err := s.AddBackend(&singleSessionBackend{session: session}, func(b *BackendInfo) {
+			*b = *bi
+		}); err != nil {
+			t.Fatalf("AddBackend failed: %v", err)
+		}
+
+		logCapture.WaitFor(t, 5*time.Second, "Received a rejection message from peer.")
+		logCapture.WaitFor(t, 5*time.Second, "Backend error: remote node rejected the connection")
+	})
 }

@@ -1,9 +1,7 @@
 package mesh
 
 import (
-	"bytes"
 	"context"
-	"encoding/json"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -542,79 +540,18 @@ func TestRuntimeParams(t *testing.T) {
 }
 
 func TestKubeRuntimeParams(t *testing.T) {
-	checkSkipKube(t)
-
-	m := NewLibMesh()
-	node1 := m.NewLibNode("node1")
-	node1.workerConfigs = []workceptor.WorkerConfig{
-		workceptor.KubeWorkerCfg{
-			WorkType:         "echo",
-			AuthMethod:       "runtime",
-			Namespace:        "default",
-			AllowRuntimePod:  true,
-			AllowRuntimeAuth: true,
-		},
-	}
-
-	m.Start(t.Name())
-
 	ctx1, cancel1 := context.WithTimeout(context.Background(), 120*time.Second)
 	defer cancel1()
 
-	err := m.WaitForReady(ctx1)
-	if err != nil {
-		t.Fatal(err, m.GetDataDir())
-	}
-	nodes := m.GetNodes()
-	controllers := make(map[string]*ReceptorControl)
-	controllers["node1"] = NewReceptorControl()
+	m, controller, unitID := submitRuntimeKubeWork(ctx1, t, "echo", "testdata/echo-pod.yml")
+	defer m.Destroy()
 
-	err = controllers["node1"].Connect(nodes["node1"].GetControlSocket())
-	if err != nil {
-		t.Fatal(err, m.GetDataDir())
-	}
-	submitJSON := new(bytes.Buffer)
-	err = json.Compact(submitJSON, []byte(`{
-		"command": "work",
-		"subcommand": "submit",
-		"node": "localhost",
-		"worktype": "echo",
-		"secret_kube_pod": "%s",
-		"secret_kube_config": "%s"
-    }`))
-	if err != nil {
-		t.Fatal(err)
-	}
-
-	kubeConfigBytes, err := os.ReadFile(filepath.Join(os.Getenv("HOME"), ".kube/config")) //nolint:gosec // G703: reading kubeconfig from well-known path
-	if err != nil {
-		t.Fatal(err)
-	}
-
-	// is there a better way to do this?
-	kubeConfig := strings.ReplaceAll(string(kubeConfigBytes), "\n", "\\n")
-
-	echoPodBytes, err := os.ReadFile("testdata/echo-pod.yml")
-	if err != nil {
-		t.Fatal(err)
-	}
-
-	// is there a better way to do this?
-	echoPod := strings.ReplaceAll(string(echoPodBytes), "\n", "\\n")
-
-	command := fmt.Sprintf(submitJSON.String(), echoPod, kubeConfig)
-
-	unitID, err := controllers["node1"].WorkSubmitJSON(command)
+	err := controller.AssertWorkSucceeded(ctx1, unitID)
 	if err != nil {
 		t.Fatal(err, m.GetDataDir())
 	}
 
-	err = controllers["node1"].AssertWorkSucceeded(ctx1, unitID)
-	if err != nil {
-		t.Fatal(err, m.GetDataDir())
-	}
-
-	err = controllers["node1"].AssertWorkResults(unitID, []byte("1\n2\n3\n4\n5\n"))
+	err = controller.AssertWorkResults(unitID, []byte("1\n2\n3\n4\n5\n"))
 	if err != nil {
 		t.Fatal(err, m.GetDataDir())
 	}
@@ -672,7 +609,7 @@ func TestKubeContainerFailure(t *testing.T) {
 			WorkType:   "kubejob",
 			AuthMethod: "kubeconfig",
 			Image:      "alpine",
-			KubeConfig: filepath.Join(os.Getenv("HOME"), ".kube/config"),
+			KubeConfig: getKubeConfigPath(),
 			Namespace:  "default",
 			Command:    "thiscommandwontexist",
 		},

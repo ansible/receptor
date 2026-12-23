@@ -95,6 +95,8 @@ kubectl:
 		chmod 0700 $(KUBECTL_BINARY); \
 	fi
 
+include kube.mk
+
 GOLANGCI_LINT_VERSION ?= v2.12.2
 GOLANGCI_LINT_BINARY := $(shell go env GOPATH)/bin/golangci-lint
 
@@ -180,9 +182,17 @@ coverage: build-all
 		-race \
 		-timeout 5m
 
-test: receptor
+test: receptor kube-setup
+	@SKIP="$$SKIP_KUBE"; \
+	if [ "$$SKIP" != "1" ] \
+		&& ! KUBECONFIG="$(KUBECONFIG_TEST_FILE)" kubectl config current-context 2>/dev/null | grep -q '^kind-$(KIND_CLUSTER)$$'; then \
+		echo "warning: kind cluster $(KIND_CLUSTER) not available - skipping Kubernetes tests"; \
+		SKIP=1; \
+	fi; \
 	PATH="${PWD}:${PATH}" \
-		$(GO) test $$($(GO) list ./...) \
+	SKIP_KUBE="$$SKIP" \
+	KUBECONFIG="$(KUBECONFIG_TEST_FILE)" \
+	$(GO) test $$($(GO) list ./...) \
 		$(TESTCMD) \
 		-count=1 \
 		-race \

@@ -59,14 +59,11 @@ jobs:
       - name: Set executable bit on the receptor binary
         run: chmod +x ./receptor
 
-      - name: Download kind binary
-        run: curl --proto '=https' --tlsv1.2 -Lo ./kind https://kind.sigs.k8s.io/dl/latest/kind-linux-amd64 && chmod +x ./kind
+      - name: Set up Kubernetes test cluster
+        run: make kube-setup
 
-      - name: Create k8s cluster
-        run: ./kind create cluster --wait 60s
-
-      - name: Wait for nodes to be ready
-        run: kubectl wait --for=condition=Ready nodes --all --timeout=60s
+      - name: Export test cluster kubeconfig
+        run: echo "KUBECONFIG=$(make -s kubeconfig-path)" >> "$GITHUB_ENV"
 
       - name: Interact with the cluster
         run: kubectl get nodes

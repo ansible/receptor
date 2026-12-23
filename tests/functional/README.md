@@ -11,9 +11,14 @@ The following are needed to run the integration tests:
  * `receptor` must be in your path, I have symlinked `~/bin/receptor` to the
    `receptor` binary in my repo so my current dev build is always in my path.
  * `lsof` is used to check if processes are bound to the right ports
- * In order to run the kubernetes integration tests you must have a running
-   kubernetes and a `~/.kube/config` that has access to the default namespace
-   as the kubernetes tests will expect they can run there. To skip kubernetes
+ * In order to run the kubernetes integration tests, `make test` automatically
+   prepares a local kind cluster named `receptor-test` (downloading the `kind`
+   binary if needed). This requires a working container runtime (docker or
+   podman) and `kubectl` on your `PATH`. The cluster's kubeconfig is written to
+   a dedicated file (`/tmp/receptor-<username>-kubeconfig`) which the tests
+   load via `KUBECONFIG`, leaving `~/.kube/config` untouched; the tests expect
+   they can run in the default namespace. If no container runtime is available
+   the kubernetes tests are skipped automatically. To always skip kubernetes
    tests set `SKIP_KUBE=1` in your environment.
  * In order to run the receptorctl tests you must have python3, virtualenv, and
    pip installed. The `receptorctl-tests` make target will setup a virtualenv
@@ -90,3 +95,42 @@ to the github image registry. The tests also start a minikube k8s cluster for
 testing the k8s integration. If the tests fail, we collect all the node logs
 for each test mesh and archive it however we do not have a way to generate
 a junit test report and archive that.
+
+## Kubernetes API Stream Timeout Test
+
+Receptor's kube worker streams pod logs through the kubelet API, whose HTTP
+server closes any stream that lasts longer than its read/write timeout
+(4 hours upstream). The workceptor must re-attach the log stream without
+losing output (`KubeLoggingWithReconnect` in `pkg/workceptor/kubernetes.go`).
+
+`TestKubeAPIStreamTimeout` verifies this behavior end to end. Because a 4h
+wait is impractical, the test only runs against a kind cluster whose kubelet
+has been patched with a ~5 second timeout. The test is skipped unless
+`KUBELET_PATCHED=1` is set, so `make test` is unaffected.
+
+To run it:
+
+```
+make test-kubelet-timeout
+```
+
+This target:
+1. Creates/reuses the `receptor-test` kind cluster (`make kube-setup`).
+2. Builds a kubelet from the kubernetes source at the cluster's exact
+   version, inside a `receptor-kubelet-builder` container (kept around so
+   subsequent builds are incremental), patching the timeouts in
+   `pkg/kubelet/server/server.go` to `KUBELET_TIMEOUT_PATCH` (default
+   `5 * time.Second`).
+3. Copies the patched kubelet into the kind node and restarts it.
+4. Runs `TestKubeAPIStreamTimeout`, which submits a pod that prints one line
+   per second for 30 seconds (spanning several stream timeouts), then asserts
+   the work succeeds with all output intact and that the workceptor logged
+   the recoverable EOF (`Detected EOF Error`).
+
+The cluster's kubelet reports a `-dirty` version afterwards; reset it with:
+
+```
+./kind delete cluster --name receptor-test
+```
+
+Remove the builder container with `make kubelet-patch-clean`.

@@ -1117,15 +1117,7 @@ func (s *Netceptor) forwardMessage(md *MessageData) error {
 	nextHop, ok := s.routingTable[md.ToNode]
 	s.routingTableLock.RUnlock()
 	if !ok {
-		if md.FromService != "unreach" {
-			_ = s.sendUnreachable(md.FromNode, &UnreachableMessage{
-				FromNode:    md.FromNode,
-				ToNode:      md.ToNode,
-				FromService: md.FromService,
-				ToService:   md.ToService,
-				Problem:     ProblemNoRoute,
-			})
-		}
+		s.notifyForwardingFailure(md, ProblemNoRoute)
 
 		return errors.New(ProblemNoRoute)
 	}
@@ -1133,15 +1125,7 @@ func (s *Netceptor) forwardMessage(md *MessageData) error {
 	c, ok := s.connections[nextHop]
 	s.connLock.RUnlock()
 	if !ok || c.WriteChan == nil {
-		if md.FromService != "unreach" {
-			_ = s.sendUnreachable(md.FromNode, &UnreachableMessage{
-				FromNode:    md.FromNode,
-				ToNode:      md.ToNode,
-				FromService: md.FromService,
-				ToService:   md.ToService,
-				Problem:     ProblemNoConnection,
-			})
-		}
+		s.notifyForwardingFailure(md, ProblemNoConnection)
 
 		return errors.New(ProblemNoConnection)
 	}
@@ -1154,11 +1138,28 @@ func (s *Netceptor) forwardMessage(md *MessageData) error {
 	s.Logger.Trace("    Forwarding data length %d via %s\n", len(md.Data), nextHop)
 	select {
 	case <-c.Context.Done():
+		s.notifyForwardingFailure(md, ProblemNoConnection)
+
 		return fmt.Errorf("connInfo cancelled while forwarding message")
 	case c.WriteChan <- message:
 	}
 
 	return nil
+}
+
+// notifyForwardingFailure tells the originator of md that it could not be forwarded.
+// Notifications about notifications are not sent, so a failure cannot loop.
+func (s *Netceptor) notifyForwardingFailure(md *MessageData, problem string) {
+	if md.FromService == "unreach" {
+		return
+	}
+	_ = s.sendUnreachable(md.FromNode, &UnreachableMessage{
+		FromNode:    md.FromNode,
+		ToNode:      md.ToNode,
+		FromService: md.FromService,
+		ToService:   md.ToService,
+		Problem:     problem,
+	})
 }
 
 // Generates and sends a message over the Receptor network, specifying HopsToLive.

@@ -424,7 +424,23 @@ func (s *Netceptor) DialContext(ctx context.Context, node string, service string
 	}()
 	// Cancel the dial if the remote service becomes unreachable.
 	doneChan := make(chan struct{}, 1)
-	go MonitorUnreachable(pc, doneChan, rAddr, ccancel)
+	go monitorUnreachable(pc, doneChan, rAddr, ccancel, func(problem string) bool {
+		switch problem {
+		case ProblemServiceUnknown:
+			return true
+		case ProblemNoRoute, ProblemNoConnection:
+			// A missing route usually comes back within seconds and QUIC retransmits what was lost,
+			// so it only fails a dial that is still in progress, never a connection that is up.
+			select {
+			case <-okChan:
+				return false
+			default:
+				return true
+			}
+		}
+
+		return false
+	})
 	_ = os.Setenv("QUIC_GO_DISABLE_RECEIVE_BUFFER_WARNING", "1")
 	statelessResetKey := make([]byte, 32)
 	rand.Read(statelessResetKey)
@@ -486,9 +502,16 @@ func (s *Netceptor) DialContext(ctx context.Context, node string, service string
 	return conn, nil
 }
 
-// monitorUnreachable receives unreachable messages from the underlying PacketConn, and ends the connection
+// MonitorUnreachable receives unreachable messages from the underlying PacketConn, and ends the connection
 // if the remote service has gone away.
 func MonitorUnreachable(pc PacketConner, doneChan chan struct{}, remoteAddr Addr, cancel context.CancelFunc) {
+	monitorUnreachable(pc, doneChan, remoteAddr, cancel, func(problem string) bool {
+		return problem == ProblemServiceUnknown
+	})
+}
+
+// monitorUnreachable calls cancel when the remote address reports a problem for which cancelOn is true.
+func monitorUnreachable(pc PacketConner, doneChan chan struct{}, remoteAddr Addr, cancel context.CancelFunc, cancelOn func(problem string) bool) {
 	msgCh := pc.SubscribeUnreachable(doneChan)
 	if msgCh == nil {
 		cancel()
@@ -497,7 +520,7 @@ func MonitorUnreachable(pc PacketConner, doneChan chan struct{}, remoteAddr Addr
 	}
 	// read from channel until closed
 	for msg := range msgCh {
-		if (msg.Problem == ProblemServiceUnknown || msg.Problem == ProblemNoRoute || msg.Problem == ProblemNoConnection) && msg.ToNode == remoteAddr.node && msg.ToService == remoteAddr.service {
+		if cancelOn(msg.Problem) && msg.ToNode == remoteAddr.node && msg.ToService == remoteAddr.service {
 			pc.GetLogger().Warning("remote service %s to node %s is unreachable", msg.ToService, msg.ToNode)
 			cancel()
 		}

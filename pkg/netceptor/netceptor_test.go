@@ -3,8 +3,11 @@ package netceptor
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
+	"io"
 	"log"
+	"net"
 	"os"
 	"path/filepath"
 	"strings"
@@ -507,20 +510,33 @@ func TestDuplicateNodeDetection(t *testing.T) {
 }
 
 func TestForwardMessageUnreachable(t *testing.T) {
+	cancelled, cancel := context.WithCancel(context.Background())
+	cancel()
 	for _, testCase := range []struct {
-		name     string
-		addRoute bool
+		name    string
+		route   string
+		conn    *connInfo
+		problem string
 	}{
-		{name: "no route"},
-		{name: "no connection to next hop", addRoute: true},
+		{name: "no route", problem: ProblemNoRoute},
+		{name: "no connection to next hop", route: "node3", problem: ProblemNoConnection},
+		{
+			name:    "next hop cancelled while forwarding",
+			route:   "node3",
+			conn:    &connInfo{WriteChan: make(chan []byte), Context: cancelled},
+			problem: ProblemNoConnection,
+		},
 	} {
 		t.Run(testCase.name, func(t *testing.T) {
 			n := New(context.Background(), "node1")
 			defer n.Shutdown()
 			n.AddNameHash("node2")
-			if testCase.addRoute {
-				n.AddNameHash("node3")
-				n.routingTable["node2"] = "node3"
+			if testCase.route != "" {
+				n.AddNameHash(testCase.route)
+				n.routingTable["node2"] = testCase.route
+			}
+			if testCase.conn != nil {
+				n.connections[testCase.route] = testCase.conn
 			}
 			pc, err := n.ListenPacket("testsvc")
 			if err != nil {
@@ -542,13 +558,166 @@ func TestForwardMessageUnreachable(t *testing.T) {
 
 			select {
 			case got := <-unreachable:
-				if got.FromNode != "node1" || got.FromService != "testsvc" || got.ToNode != "node2" || got.ToService != "testsvc" || got.Problem != ProblemNoRoute && got.Problem != ProblemNoConnection {
-					t.Fatalf("unexpected unreachable notification: %+v", got)
+				if got.FromNode != "node1" || got.FromService != "testsvc" || got.ToNode != "node2" || got.ToService != "testsvc" || got.Problem != testCase.problem {
+					t.Fatalf("unexpected unreachable notification, want problem %q: %+v", testCase.problem, got)
 				}
 			case <-time.After(time.Second):
 				t.Fatal("timed out waiting for unreachable notification")
 			}
 		})
+	}
+}
+
+// connectedChain returns nodes node1..nodeN, each connected to the next, once the ends have routes to each other.
+func connectedChain(t *testing.T, count int) []*Netceptor {
+	t.Helper()
+	nodes := make([]*Netceptor, count)
+	backends := make([][2]*ExternalBackend, count)
+	for i := range nodes {
+		nodes[i] = New(context.Background(), fmt.Sprintf("node%d", i+1))
+		for j := range backends[i] {
+			backend, err := NewExternalBackend()
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err = nodes[i].AddBackend(backend); err != nil {
+				t.Fatal(err)
+			}
+			backends[i][j] = backend
+		}
+	}
+	t.Cleanup(func() {
+		for _, n := range nodes {
+			n.Shutdown()
+		}
+		for _, n := range nodes {
+			n.BackendWait()
+		}
+	})
+	for i := 0; i < count-1; i++ {
+		c1, c2, err := socketpair.New("unix")
+		if err != nil {
+			t.Fatal(err)
+		}
+		backends[i][1].NewConnection(MessageConnFromNetConn(c1), true)
+		backends[i+1][0].NewConnection(MessageConnFromNetConn(c2), true)
+	}
+	hasRoute := func(from *Netceptor, to string) bool {
+		from.routingTableLock.RLock()
+		defer from.routingTableLock.RUnlock()
+		_, ok := from.routingTable[to]
+
+		return ok
+	}
+	first, last := nodes[0], nodes[count-1]
+	deadline := time.Now().Add(10 * time.Second)
+	for !hasRoute(first, last.NodeID()) || !hasRoute(last, first.NodeID()) {
+		if time.Now().After(deadline) {
+			t.Fatal("timed out waiting for nodes to connect")
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+
+	return nodes
+}
+
+// A route that is briefly missing on a hop must not end a stream that is up: QUIC retransmits what was lost once routes return.
+func TestEstablishedStreamSurvivesMissingRoute(t *testing.T) {
+	nodes := connectedChain(t, 3)
+	n1, middle, n2 := nodes[0], nodes[1], nodes[2]
+	li, err := n2.Listen("svc", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer li.Close()
+	accepted := make(chan net.Conn, 1)
+	go func() {
+		conn, acceptErr := li.Accept()
+		if acceptErr != nil {
+			t.Error(acceptErr)
+		}
+		accepted <- conn
+	}()
+	client, err := n1.Dial("node3", "svc", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer client.CloseConnection()
+	var server net.Conn
+	select {
+	case server = <-accepted:
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for the connection to be accepted")
+	}
+	defer server.Close()
+
+	notices := n2.GetUnreachableBroker().Subscribe()
+	middle.routingTableLock.Lock()
+	nextHop := middle.routingTable["node1"]
+	delete(middle.routingTable, "node1")
+	middle.routingTableLock.Unlock()
+	if _, err = server.Write([]byte("during the gap ")); err != nil {
+		t.Fatal(err)
+	}
+	for noticed := false; !noticed; {
+		select {
+		case msg := <-notices:
+			if got, ok := msg.(UnreachableNotification); ok && got.Problem == ProblemNoRoute {
+				noticed = true
+			}
+		case <-time.After(5 * time.Second):
+			t.Fatal("no unreachable notice for the missing route")
+		}
+	}
+	middle.routingTableLock.Lock()
+	middle.routingTable["node1"] = nextHop
+	middle.routingTableLock.Unlock()
+	if _, err = server.Write([]byte("after the gap")); err != nil {
+		t.Fatalf("the stream was closed by the missing route: %v", err)
+	}
+
+	want := "during the gap after the gap"
+	got := make([]byte, len(want))
+	if err = client.SetReadDeadline(time.Now().Add(10 * time.Second)); err != nil {
+		t.Fatal(err)
+	}
+	if _, err = io.ReadFull(client, got); err != nil {
+		t.Fatalf("the stream did not deliver what was written across the gap: %v", err)
+	}
+	if string(got) != want {
+		t.Fatalf("got %q, want %q", got, want)
+	}
+	// The stream is still open: nothing more arrives, and in particular no end of stream.
+	if err = client.SetReadDeadline(time.Now().Add(500 * time.Millisecond)); err != nil {
+		t.Fatal(err)
+	}
+	if _, err = client.Read(make([]byte, 1)); !errors.Is(err, os.ErrDeadlineExceeded) {
+		t.Fatalf("expected the stream to stay open, got %v", err)
+	}
+}
+
+// A dial that a hop cannot route fails at once instead of waiting for the handshake timeout.
+func TestDialFailsFastWhenAHopHasNoRoute(t *testing.T) {
+	nodes := connectedChain(t, 3)
+	nodes[1].routingTableLock.Lock()
+	delete(nodes[1].routingTable, "node3")
+	nodes[1].routingTableLock.Unlock()
+
+	errCh := make(chan error, 1)
+	go func() {
+		conn, err := nodes[0].Dial("node3", "svc", nil)
+		if conn != nil {
+			_ = conn.CloseConnection()
+		}
+		errCh <- err
+	}()
+	select {
+	case err := <-errCh:
+		if err == nil {
+			t.Fatal("expected the dial to fail")
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("the dial kept waiting although a hop has no route")
 	}
 }
 

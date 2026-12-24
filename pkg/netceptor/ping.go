@@ -34,9 +34,13 @@ func SendPing(ctx context.Context, s NetcForPing, target string, hopsToLive byte
 	errorChan := make(chan errorResult)
 	go func() {
 		for msg := range unrCh {
-			errorChan <- errorResult{
+			select {
+			case errorChan <- errorResult{
 				err:      fmt.Errorf("%s", msg.Problem),
 				fromNode: msg.ReceivedFromNode,
+			}:
+			case <-ctxPing.Done():
+				// keep draining so the subscription can close once SendPing returns
 			}
 		}
 	}()

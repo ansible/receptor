@@ -497,7 +497,7 @@ func MonitorUnreachable(pc PacketConner, doneChan chan struct{}, remoteAddr Addr
 	}
 	// read from channel until closed
 	for msg := range msgCh {
-		if msg.Problem == ProblemServiceUnknown && msg.ToNode == remoteAddr.node && msg.ToService == remoteAddr.service {
+		if (msg.Problem == ProblemServiceUnknown || msg.Problem == ProblemNoRoute || msg.Problem == ProblemNoConnection) && msg.ToNode == remoteAddr.node && msg.ToService == remoteAddr.service {
 			pc.GetLogger().Warning("remote service %s to node %s is unreachable", msg.ToService, msg.ToNode)
 			cancel()
 		}

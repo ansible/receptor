@@ -7,6 +7,7 @@ import (
 	"crypto/tls"
 	"encoding/binary"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"math"
@@ -170,6 +171,10 @@ const (
 	ProblemExpiredInTransit = "message expired"
 	// ProblemRejected occurs when a packet is rejected by a firewall rule.
 	ProblemRejected = "blocked by firewall"
+	// ProblemNoRoute occurs when a message cannot be routed to its destination.
+	ProblemNoRoute = "no route to node"
+	// ProblemNoConnection occurs when a message's next hop is unavailable.
+	ProblemNoConnection = "no connection to next hop"
 )
 
 // MessageData contains a single message packet from the network.
@@ -1112,13 +1117,33 @@ func (s *Netceptor) forwardMessage(md *MessageData) error {
 	nextHop, ok := s.routingTable[md.ToNode]
 	s.routingTableLock.RUnlock()
 	if !ok {
-		return fmt.Errorf("no route to node")
+		if md.FromService != "unreach" {
+			_ = s.sendUnreachable(md.FromNode, &UnreachableMessage{
+				FromNode:    md.FromNode,
+				ToNode:      md.ToNode,
+				FromService: md.FromService,
+				ToService:   md.ToService,
+				Problem:     ProblemNoRoute,
+			})
+		}
+
+		return errors.New(ProblemNoRoute)
 	}
 	s.connLock.RLock()
 	c, ok := s.connections[nextHop]
 	s.connLock.RUnlock()
 	if !ok || c.WriteChan == nil {
-		return fmt.Errorf("no connection to next hop")
+		if md.FromService != "unreach" {
+			_ = s.sendUnreachable(md.FromNode, &UnreachableMessage{
+				FromNode:    md.FromNode,
+				ToNode:      md.ToNode,
+				FromService: md.FromService,
+				ToService:   md.ToService,
+				Problem:     ProblemNoConnection,
+			})
+		}
+
+		return errors.New(ProblemNoConnection)
 	}
 	message, err := s.translateDataFromMessage(md)
 	if err != nil {

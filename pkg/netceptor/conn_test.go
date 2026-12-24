@@ -1353,6 +1353,40 @@ func TestListenerSendResult(t *testing.T) {
 	})
 }
 
+func TestMonitorUnreachableForwardingFailure(t *testing.T) {
+	for _, problem := range []string{netceptor.ProblemNoRoute, netceptor.ProblemNoConnection} {
+		t.Run(problem, func(t *testing.T) {
+			ctrl := gomock.NewController(t)
+			mockPC := mock_netceptor.NewMockPacketConner(ctrl)
+			n := netceptor.New(context.Background(), "test")
+			t.Cleanup(n.Shutdown)
+			done := make(chan struct{})
+			defer close(done)
+			msgCh := make(chan netceptor.UnreachableNotification, 1)
+			mockPC.EXPECT().SubscribeUnreachable(done).Return(msgCh)
+			mockPC.EXPECT().GetLogger().Return(n.GetLogger())
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			go func() {
+				msgCh <- netceptor.UnreachableNotification{
+					UnreachableMessage: netceptor.UnreachableMessage{
+						ToNode:    "remote",
+						ToService: "service",
+						Problem:   problem,
+					},
+				}
+				close(msgCh)
+			}()
+			go netceptor.MonitorUnreachable(mockPC, done, n.NewAddr("remote", "service"), cancel)
+			select {
+			case <-ctx.Done():
+			case <-time.After(time.Second):
+				t.Fatal("stream was not cancelled for a forwarding failure")
+			}
+		})
+	}
+}
+
 func TestMonitorUnreachable(t *testing.T) {
 	testSetup := func(t *testing.T) (*gomock.Controller, *mock_netceptor.MockPacketConner, chan struct{}, *netceptor.Netceptor, netceptor.Addr, context.Context, context.CancelFunc) {
 		ctrl := gomock.NewController(t)
@@ -1420,10 +1454,11 @@ func TestMonitorUnreachable(t *testing.T) {
 	})
 
 	t.Run("Non-matching messages do not trigger cancellation", func(t *testing.T) {
-		_, mockPC, doneChan, _, remoteAddr, ctx, cancel := testSetup(t)
+		_, mockPC, doneChan, n, remoteAddr, ctx, cancel := testSetup(t)
 
 		msgCh := make(chan netceptor.UnreachableNotification, 3)
 		mockPC.EXPECT().SubscribeUnreachable(doneChan).Return(msgCh).Times(1)
+		mockPC.EXPECT().GetLogger().Return(n.GetLogger()).AnyTimes()
 
 		go func() {
 			// Wrong node

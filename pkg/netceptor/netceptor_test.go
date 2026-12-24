@@ -506,6 +506,52 @@ func TestDuplicateNodeDetection(t *testing.T) {
 	}
 }
 
+func TestForwardMessageUnreachable(t *testing.T) {
+	for _, testCase := range []struct {
+		name     string
+		addRoute bool
+	}{
+		{name: "no route"},
+		{name: "no connection to next hop", addRoute: true},
+	} {
+		t.Run(testCase.name, func(t *testing.T) {
+			n := New(context.Background(), "node1")
+			defer n.Shutdown()
+			n.AddNameHash("node2")
+			if testCase.addRoute {
+				n.AddNameHash("node3")
+				n.routingTable["node2"] = "node3"
+			}
+			pc, err := n.ListenPacket("testsvc")
+			if err != nil {
+				t.Fatal(err)
+			}
+			done := make(chan struct{})
+			defer close(done)
+			unreachable := pc.SubscribeUnreachable(done)
+			err = n.forwardMessage(&MessageData{
+				FromNode:    "node1",
+				FromService: "testsvc",
+				ToNode:      "node2",
+				ToService:   "testsvc",
+				HopsToLive:  30,
+			})
+			if err == nil {
+				t.Fatal("expected forwarding failure")
+			}
+
+			select {
+			case got := <-unreachable:
+				if got.FromNode != "node1" || got.FromService != "testsvc" || got.ToNode != "node2" || got.ToService != "testsvc" || got.Problem != ProblemNoRoute && got.Problem != ProblemNoConnection {
+					t.Fatalf("unexpected unreachable notification: %+v", got)
+				}
+			case <-time.After(time.Second):
+				t.Fatal("timed out waiting for unreachable notification")
+			}
+		})
+	}
+}
+
 func TestFirewalling(t *testing.T) {
 	lw := &logWriter{
 		t: t,

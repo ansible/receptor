@@ -7,6 +7,7 @@ import (
 	"crypto/tls"
 	"encoding/binary"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"math"
@@ -170,6 +171,10 @@ const (
 	ProblemExpiredInTransit = "message expired"
 	// ProblemRejected occurs when a packet is rejected by a firewall rule.
 	ProblemRejected = "blocked by firewall"
+	// ProblemNoRoute occurs when a message cannot be routed to its destination.
+	ProblemNoRoute = "no route to node"
+	// ProblemNoConnection occurs when a message's next hop is unavailable.
+	ProblemNoConnection = "no connection to next hop"
 )
 
 // MessageData contains a single message packet from the network.
@@ -1112,13 +1117,17 @@ func (s *Netceptor) forwardMessage(md *MessageData) error {
 	nextHop, ok := s.routingTable[md.ToNode]
 	s.routingTableLock.RUnlock()
 	if !ok {
-		return fmt.Errorf("no route to node")
+		s.notifyForwardingFailure(md, ProblemNoRoute)
+
+		return errors.New(ProblemNoRoute)
 	}
 	s.connLock.RLock()
 	c, ok := s.connections[nextHop]
 	s.connLock.RUnlock()
 	if !ok || c.WriteChan == nil {
-		return fmt.Errorf("no connection to next hop")
+		s.notifyForwardingFailure(md, ProblemNoConnection)
+
+		return errors.New(ProblemNoConnection)
 	}
 	message, err := s.translateDataFromMessage(md)
 	if err != nil {
@@ -1129,11 +1138,28 @@ func (s *Netceptor) forwardMessage(md *MessageData) error {
 	s.Logger.Trace("    Forwarding data length %d via %s\n", len(md.Data), nextHop)
 	select {
 	case <-c.Context.Done():
+		s.notifyForwardingFailure(md, ProblemNoConnection)
+
 		return fmt.Errorf("connInfo cancelled while forwarding message")
 	case c.WriteChan <- message:
 	}
 
 	return nil
+}
+
+// notifyForwardingFailure tells the originator of md that it could not be forwarded.
+// Notifications about notifications are not sent, so a failure cannot loop.
+func (s *Netceptor) notifyForwardingFailure(md *MessageData, problem string) {
+	if md.FromService == "unreach" {
+		return
+	}
+	_ = s.sendUnreachable(md.FromNode, &UnreachableMessage{
+		FromNode:    md.FromNode,
+		ToNode:      md.ToNode,
+		FromService: md.FromService,
+		ToService:   md.ToService,
+		Problem:     problem,
+	})
 }
 
 // Generates and sends a message over the Receptor network, specifying HopsToLive.

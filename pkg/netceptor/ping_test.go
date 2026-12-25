@@ -171,6 +171,42 @@ func TestSendPing_WriteError(t *testing.T) {
 	}
 }
 
+func TestSendPing_UnreachableAfterReturnDoesNotBlock(t *testing.T) {
+	ctrl := gomock.NewController(t)
+	defer ctrl.Finish()
+
+	mockNetc := mock_netceptor.NewMockNetcForPing(ctrl)
+	mockPC := mock_netceptor.NewMockPacketConner(ctrl)
+
+	ctx := context.Background()
+	addr := newTestAddr("target-node", "ping", "")
+	unreachable := make(chan netceptor.UnreachableNotification)
+
+	mockNetc.EXPECT().ListenPacket("").Return(mockPC, nil)
+	mockNetc.EXPECT().NewAddr("target-node", "ping").Return(addr)
+	mockNetc.EXPECT().NodeID().Return("local-node")
+	mockNetc.EXPECT().Context().Return(ctx).AnyTimes()
+
+	mockPC.EXPECT().SetHopsToLive(byte(64))
+	mockPC.EXPECT().SubscribeUnreachable(gomock.Any()).Return(unreachable)
+	mockPC.EXPECT().WriteTo(gomock.Any(), gomock.Any()).Return(0, errors.New("write failed"))
+	mockPC.EXPECT().ReadFrom(gomock.Any()).Return(0, addr, nil).AnyTimes()
+	mockPC.EXPECT().Close().Return(nil)
+
+	if _, _, err := netceptor.SendPing(ctx, mockNetc, "target-node", 64); err == nil {
+		t.Fatal("expected the write error")
+	}
+
+	// Notices that arrive after SendPing returned must still be taken, or the sender behind the channel blocks.
+	for range 2 {
+		select {
+		case unreachable <- netceptor.UnreachableNotification{}:
+		case <-time.After(time.Second):
+			t.Fatal("nobody receives unreachable notices after SendPing returned")
+		}
+	}
+}
+
 func TestNetceptor_Traceroute(t *testing.T) {
 	ctrl := gomock.NewController(t)
 	defer ctrl.Finish()

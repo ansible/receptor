@@ -737,6 +737,54 @@ func (h *holdWarning) Write(p []byte) (int, error) {
 	return len(p), nil
 }
 
+// publishNoRoute keeps telling every service on n that node2 has no route for toService, until stop is closed.
+// The service of a dial is among them, as it is the only one besides the reserved ones.
+func publishNoRoute(n *Netceptor, toService string, stop <-chan struct{}) <-chan struct{} {
+	published := make(chan struct{})
+	go func() {
+		defer close(published)
+		for {
+			n.listenerLock.RLock()
+			services := make([]string, 0, len(n.listenerRegistry))
+			for service := range n.listenerRegistry {
+				services = append(services, service)
+			}
+			n.listenerLock.RUnlock()
+			for _, service := range services {
+				_ = n.GetUnreachableBroker().Publish(UnreachableNotification{UnreachableMessage: UnreachableMessage{
+					FromNode: n.NodeID(), FromService: service, ToNode: "node2", ToService: toService, Problem: ProblemNoRoute,
+				}})
+			}
+			select {
+			case <-stop:
+				return
+			case <-time.After(100 * time.Microsecond):
+			}
+		}
+	}()
+
+	return published
+}
+
+// A forwarding failure for another destination must not cancel a dial.
+func TestDialIgnoresForwardingFailureOfAnotherService(t *testing.T) {
+	nodes := connectedChain(t, 2)
+	li, err := nodes[1].Listen("svc", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer li.Close()
+	stop := make(chan struct{})
+	published := publishNoRoute(nodes[0], "other", stop)
+	conn, err := nodes[0].Dial("node2", "svc", nil)
+	close(stop)
+	<-published
+	if err != nil {
+		t.Fatalf("a notice for another service cancelled the dial: %v", err)
+	}
+	_ = conn.CloseConnection()
+}
+
 // A dial whose cancellation was approved for a forwarding failure must not succeed with a cancelled connection.
 func TestDialCancelledByForwardingFailureDoesNotSucceed(t *testing.T) {
 	nodes := connectedChain(t, 2)
@@ -761,30 +809,8 @@ func TestDialCancelledByForwardingFailureDoesNotSucceed(t *testing.T) {
 		conn, dialErr := n1.Dial("node2", "svc", nil)
 		result <- dialResult{conn, dialErr}
 	}()
-	// The dial's own service is the only one registered on n1 besides the reserved ones, so notify them all.
 	stop := make(chan struct{})
-	published := make(chan struct{})
-	go func() {
-		defer close(published)
-		for {
-			n1.listenerLock.RLock()
-			services := make([]string, 0, len(n1.listenerRegistry))
-			for service := range n1.listenerRegistry {
-				services = append(services, service)
-			}
-			n1.listenerLock.RUnlock()
-			for _, service := range services {
-				_ = n1.GetUnreachableBroker().Publish(UnreachableNotification{UnreachableMessage: UnreachableMessage{
-					FromNode: n1.NodeID(), FromService: service, ToNode: "node2", ToService: "svc", Problem: ProblemNoRoute,
-				}})
-			}
-			select {
-			case <-stop:
-				return
-			case <-time.After(100 * time.Microsecond):
-			}
-		}
-	}()
+	published := publishNoRoute(n1, "svc", stop)
 	got := <-result
 	close(stop)
 	select {

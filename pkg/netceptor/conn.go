@@ -404,6 +404,8 @@ func (s *Netceptor) DialContext(ctx context.Context, node string, service string
 		tlscfg.NextProtos = []string{"netceptor"}
 	}
 	okChan := make(chan struct{})
+	// dialMu orders closing okChan against the forwarding-failure cancel below.
+	var dialMu sync.Mutex
 	closeOnce := sync.Once{}
 	pcClose := func() {
 		closeOnce.Do(func() {
@@ -431,10 +433,15 @@ func (s *Netceptor) DialContext(ctx context.Context, node string, service string
 		case ProblemNoRoute, ProblemNoConnection:
 			// A missing route usually comes back within seconds and QUIC retransmits what was lost,
 			// so it only fails a dial that is still in progress, never a connection that is up.
+			// Cancelling under dialMu keeps a dial that was approved for cancellation from succeeding.
+			dialMu.Lock()
+			defer dialMu.Unlock()
 			select {
 			case <-okChan:
 				return false
 			default:
+				ccancel()
+
 				return true
 			}
 		}
@@ -484,7 +491,16 @@ func (s *Netceptor) DialContext(ctx context.Context, node string, service string
 
 		return nil, err
 	}
+	dialMu.Lock()
+	err = cctx.Err()
 	close(okChan)
+	dialMu.Unlock()
+	if err != nil {
+		_ = qcAdapted.CloseWithError(500, err.Error())
+		_ = pc.Close()
+
+		return nil, err
+	}
 	// Release the stream and packet connection exactly once when the connection or node ends.
 	// doneChan is not a teardown signal (Close() also closes it; CloseConnection() closes it
 	// before QUIC). s.context.Done() is the only explicit node-shutdown path here: the dial

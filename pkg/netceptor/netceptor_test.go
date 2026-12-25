@@ -721,6 +721,90 @@ func TestDialFailsFastWhenAHopHasNoRoute(t *testing.T) {
 	}
 }
 
+// holdWarning blocks the log write that announces an unreachable remote service until released.
+type holdWarning struct {
+	warned  chan struct{}
+	release chan struct{}
+	once    sync.Once
+}
+
+func (h *holdWarning) Write(p []byte) (int, error) {
+	if bytes.Contains(p, []byte("is unreachable")) {
+		h.once.Do(func() { close(h.warned) })
+		<-h.release
+	}
+
+	return len(p), nil
+}
+
+// A dial whose cancellation was approved for a forwarding failure must not succeed with a cancelled connection.
+func TestDialCancelledByForwardingFailureDoesNotSucceed(t *testing.T) {
+	nodes := connectedChain(t, 2)
+	n1, n2 := nodes[0], nodes[1]
+	li, err := n2.Listen("svc", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer li.Close()
+	hold := &holdWarning{warned: make(chan struct{}), release: make(chan struct{})}
+	n1.Logger.SetOutput(hold)
+	releaseOnce := sync.Once{}
+	release := func() { releaseOnce.Do(func() { close(hold.release) }) }
+	defer release()
+
+	type dialResult struct {
+		conn *Conn
+		err  error
+	}
+	result := make(chan dialResult, 1)
+	go func() {
+		conn, dialErr := n1.Dial("node2", "svc", nil)
+		result <- dialResult{conn, dialErr}
+	}()
+	// The dial's own service is the only one registered on n1 besides the reserved ones, so notify them all.
+	stop := make(chan struct{})
+	published := make(chan struct{})
+	go func() {
+		defer close(published)
+		for {
+			n1.listenerLock.RLock()
+			services := make([]string, 0, len(n1.listenerRegistry))
+			for service := range n1.listenerRegistry {
+				services = append(services, service)
+			}
+			n1.listenerLock.RUnlock()
+			for _, service := range services {
+				_ = n1.GetUnreachableBroker().Publish(UnreachableNotification{UnreachableMessage: UnreachableMessage{
+					FromNode: n1.NodeID(), FromService: service, ToNode: "node2", ToService: "svc", Problem: ProblemNoRoute,
+				}})
+			}
+			select {
+			case <-stop:
+				return
+			case <-time.After(100 * time.Microsecond):
+			}
+		}
+	}()
+	got := <-result
+	close(stop)
+	select {
+	case <-hold.warned:
+	default:
+		t.Skip("the dial finished before a notice reached it")
+	}
+	release()
+	<-published
+	if got.err != nil {
+		return
+	}
+	defer got.conn.CloseConnection()
+	select {
+	case <-got.conn.Context().Done():
+		t.Fatal("the dial succeeded although a forwarding failure cancelled it")
+	case <-time.After(500 * time.Millisecond):
+	}
+}
+
 func TestFirewalling(t *testing.T) {
 	lw := &logWriter{
 		t: t,

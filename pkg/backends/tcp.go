@@ -17,6 +17,42 @@ import (
 	"github.com/spf13/viper"
 )
 
+const (
+	tcpKeepAliveIdle     = 60 * time.Second
+	tcpKeepAliveInterval = 15 * time.Second
+	tcpKeepAliveCount    = 4
+)
+
+// defaultTCPKeepAliveConfig returns the keepalive settings for TCP backend
+// connections. Idle NAT and load-balancer timeouts silently drop quiet mesh
+// links, so keepalives turn that into a prompt link error the redial loop can
+// recover from.
+func defaultTCPKeepAliveConfig() net.KeepAliveConfig {
+	return net.KeepAliveConfig{
+		Enable:   true,
+		Idle:     tcpKeepAliveIdle,
+		Interval: tcpKeepAliveInterval,
+		Count:    tcpKeepAliveCount,
+	}
+}
+
+// configureTCPKeepAlive enables keepalives on conn, unwrapping a TLS
+// connection to reach the underlying TCP connection.
+func configureTCPKeepAlive(conn net.Conn) error {
+	var tcpConn *net.TCPConn
+	switch c := conn.(type) {
+	case *net.TCPConn:
+		tcpConn = c
+	case *tls.Conn:
+		tcpConn, _ = c.NetConn().(*net.TCPConn)
+	}
+	if tcpConn == nil {
+		return fmt.Errorf("connection is not a TCP connection")
+	}
+
+	return tcpConn.SetKeepAliveConfig(defaultTCPKeepAliveConfig())
+}
+
 // TCPDialer implements Backend for outbound TCP.
 type TCPDialer struct {
 	address string
@@ -51,7 +87,7 @@ func (b *TCPDialer) Start(ctx context.Context, wg *sync.WaitGroup) (chan netcept
 		func(closeChan chan struct{}) (netceptor.BackendSession, error) {
 			var conn net.Conn
 			var err error
-			dialer := &net.Dialer{}
+			dialer := &net.Dialer{KeepAliveConfig: defaultTCPKeepAliveConfig()}
 			if b.tls == nil {
 				conn, err = dialer.DialContext(ctx, "tcp", b.address)
 			} else {
@@ -143,6 +179,14 @@ func (b *TCPListener) Start(ctx context.Context, wg *sync.WaitGroup) (chan netce
 				}
 				if err != nil {
 					return nil, err
+				}
+				if err := configureTCPKeepAlive(c); err != nil {
+					if b.logger != nil {
+						b.logger.Warning("Failed to enable TCP keepalive on accepted connection: %s\n", err)
+					}
+					_ = c.Close()
+
+					continue
 				}
 
 				break
